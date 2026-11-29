@@ -852,6 +852,29 @@ class YouTubeNotification(commands.Cog):
                             "UPDATE deliveries SET last_status=? WHERE guild_id=? AND video_id=?",
                             (delivery_item["status"], config["guild_id"], video_id),
                         )
+                    else:
+                        # A stale delivery row must not permanently suppress a new
+                        # Forum post when its previously recorded thread was deleted.
+                        guild = self.bot.get_guild(config["guild_id"])
+                        if guild is not None and guild.get_thread(delivery["thread_id"]) is None:
+                            try:
+                                await guild.fetch_channel(delivery["thread_id"])
+                            except discord.NotFound:
+                                log.warning(
+                                    "Recorded YouTube thread no longer exists; recreating: guild=%s video=%s thread=%s",
+                                    config["guild_id"], video_id, delivery["thread_id"],
+                                )
+                                self.database().execute(
+                                    "DELETE FROM deliveries WHERE guild_id=? AND video_id=?",
+                                    (config["guild_id"], video_id),
+                                )
+                                await self.create_forum_thread(config, delivery_item)
+                            except discord.HTTPException:
+                                # Transient API failures should not create duplicate threads.
+                                log.exception(
+                                    "Could not verify recorded YouTube thread: guild=%s video=%s thread=%s",
+                                    config["guild_id"], video_id, delivery["thread_id"],
+                                )
                     continue
 
                 should_create = delivery_item["status"] in {"upcoming", "live"}
