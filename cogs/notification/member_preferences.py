@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+
+import aiohttp
 from typing import Any
 
 import discord
@@ -96,24 +99,24 @@ class PublicNotificationPanel(discord.ui.LayoutView):
 class BackToChannelsButton(discord.ui.Button):
     def __init__(self, parent):
         super().__init__(label="チャンネル選択に戻る", style=discord.ButtonStyle.secondary)
-        self.parent = parent
+        self.owner_view = parent
 
     async def callback(self, interaction: discord.Interaction):
-        await self.parent.back_to_channels(interaction)
+        await self.owner_view.back_to_channels(interaction)
 
 
 class FinishPreferenceButton(discord.ui.Button):
     def __init__(self, parent):
         super().__init__(label="終了する", style=discord.ButtonStyle.primary)
-        self.parent = parent
+        self.owner_view = parent
 
     async def callback(self, interaction: discord.Interaction):
-        await self.parent.finish(interaction)
+        await self.owner_view.finish(interaction)
 
 
 class ChannelSelect(discord.ui.Select):
     def __init__(self, parent: "ChannelSelectView"):
-        self.parent = parent
+        self.owner_view = parent
         page = parent.channels[parent.offset:parent.offset + 25]
         options = [
             discord.SelectOption(
@@ -132,8 +135,8 @@ class ChannelSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         view = CategorySelectView(
-            self.parent.cog, self.parent.guild_id,
-            self.parent.user_id, self.values[0],
+            self.owner_view.cog, self.owner_view.guild_id,
+            self.owner_view.user_id, self.values[0],
         )
         view.message = interaction.message
         await interaction.response.edit_message(view=view)
@@ -142,13 +145,13 @@ class ChannelSelect(discord.ui.Select):
 class ChannelPageButton(discord.ui.Button):
     def __init__(self, parent: "ChannelSelectView", offset: int, label: str):
         super().__init__(label=label, style=discord.ButtonStyle.secondary)
-        self.parent = parent
+        self.owner_view = parent
         self.offset = offset
 
     async def callback(self, interaction: discord.Interaction):
         view = ChannelSelectView(
-            self.parent.cog, self.parent.guild_id,
-            self.parent.channels, self.offset, user_id=self.parent.user_id,
+            self.owner_view.cog, self.owner_view.guild_id,
+            self.owner_view.channels, self.offset, user_id=self.owner_view.user_id,
         )
         view.message = interaction.message
         await interaction.response.edit_message(view=view)
@@ -225,7 +228,7 @@ class ChannelSelectView(MemberPreferenceView):
 
 class PreferenceCategorySelect(discord.ui.Select):
     def __init__(self, parent: "CategorySelectView"):
-        self.parent = parent
+        self.owner_view = parent
         options = [
             discord.SelectOption(label=label, value=key, description=description)
             for key, (label, description) in CATEGORIES.items()
@@ -239,8 +242,8 @@ class PreferenceCategorySelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         view = PreferenceEditorView(
-            self.parent.cog, self.parent.guild_id,
-            interaction.user.id, self.parent.channel_id, self.values[0],
+            self.owner_view.cog, self.owner_view.guild_id,
+            interaction.user.id, self.owner_view.channel_id, self.values[0],
         )
         view.message = interaction.message
         await interaction.response.edit_message(view=view)
@@ -287,10 +290,10 @@ class PreferenceToggleButton(discord.ui.Button):
             label="通知をOFFにする" if enabled else "通知をONにする",
             style=discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success,
         )
-        self.parent = parent
+        self.owner_view = parent
 
     async def callback(self, interaction: discord.Interaction):
-        await self.parent.toggle(interaction)
+        await self.owner_view.toggle(interaction)
 
 
 class PreferenceEditorView(MemberPreferenceView):
@@ -479,6 +482,10 @@ class YouTubeMemberPreferences(commands.Cog):
                 log.info("DM is closed for user %s.", row["user_id"])
             except discord.HTTPException:
                 log.exception("Could not send notification DM to user %s.", row["user_id"])
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                # A temporary network/DNS failure for one DM must not abort
+                # the remaining notifications or the Forum delivery pipeline.
+                log.exception("Network error while sending notification DM to user %s.", row["user_id"])
 
     async def publish_panel(self, guild: discord.Guild, target_channel: discord.abc.Messageable | None = None) -> tuple[bool, str]:
         """Create or update the public member preference panel."""

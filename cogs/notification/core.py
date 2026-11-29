@@ -88,8 +88,11 @@ def resolve_notification_role_ids(
     return list(dict.fromkeys(role_id for role_id in role_ids if role_id))
 
 
-def notification_layout(item: dict[str, Any], notify_role_ids: list[int] | None = None) -> discord.ui.LayoutView:
+def notification_layout(
+    item: dict[str, Any], role_ids: list[int] | None = None
+) -> discord.ui.LayoutView:
     """Build the YouTube notification using Discord Components V2."""
+
     content_type = item.get("content_type", "horizontal")
     status = item.get("status", "video")
 
@@ -157,8 +160,11 @@ def notification_layout(item: dict[str, Any], notify_role_ids: list[int] | None 
     footer = f"-# YouTubeNotice ｜ {footer_date}" if footer_date else "-# YouTubeNotice"
     container.add_item(discord.ui.TextDisplay(footer))
 
-    for role_id in dict.fromkeys(notify_role_ids or []):
-        container.add_item(discord.ui.TextDisplay(f"<@&{role_id}>"))
+    # Keep role mentions inside the LayoutView, at its very bottom.
+    if role_ids:
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay(" ".join(f"<@&{role_id}>" for role_id in role_ids)))
+
     view.add_item(container)
     return view
 
@@ -457,8 +463,12 @@ class YouTubeNotification(commands.Cog):
             if target is None:
                 try:
                     target = await guild.fetch_channel(row["error_log_channel_id"])
-                except discord.HTTPException:
-                    log.warning("Configured error log channel unavailable: guild=%s channel=%s", guild_id, row["error_log_channel_id"])
+                except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+                    log.warning(
+                        "Configured error log channel unavailable: guild=%s channel=%s",
+                        guild_id, row["error_log_channel_id"],
+                        exc_info=True,
+                    )
                     continue
             detail = message[:2500]
             if exception is not None:
@@ -479,8 +489,13 @@ class YouTubeNotification(commands.Cog):
                        ON CONFLICT(guild_id,error_key) DO UPDATE SET last_sent_at=excluded.last_sent_at""",
                     (guild_id, error_key, now.isoformat()),
                 )
-            except discord.HTTPException:
-                log.exception("Could not send operational error report: guild=%s channel=%s", guild_id, row["error_log_channel_id"])
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+                # Error reporting must never raise a second exception and
+                # interrupt the original notification/reconciliation flow.
+                log.exception(
+                    "Could not send operational error report: guild=%s channel=%s",
+                    guild_id, row["error_log_channel_id"],
+                )
 
     async def resolve_channel_id(self, raw_value: str) -> str | None:
         """Resolve a channel ID, @handle, or supported YouTube channel URL."""
@@ -521,19 +536,34 @@ class YouTubeNotification(commands.Cog):
         if not API_KEY or not self.session:
             return None
         request_params = {**params, "key": API_KEY}
-        try:
-            async with self.session.get(f"{YOUTUBE_API}/{endpoint}", params=request_params) as response:
-                payload = await response.json(content_type=None)
-                if response.status != 200:
+        for attempt in range(3):
+            try:
+                async with self.session.get(
+                    f"{YOUTUBE_API}/{endpoint}", params=request_params
+                ) as response:
+                    payload = await response.json(content_type=None)
+                    if response.status != 200:
+                        log.warning(
+                            "YouTube API %s returned HTTP %s: %s",
+                            endpoint, response.status, str(payload)[:500],
+                        )
+                        return None
+                    return payload
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt < 2:
+                    delay = attempt + 1
                     log.warning(
-                        "YouTube API %s returned HTTP %s: %s",
-                        endpoint, response.status, str(payload)[:500],
+                        "YouTube API %s network request failed (%d/3): %s; retrying in %ds",
+                        endpoint, attempt + 1, type(exc).__name__, delay,
                     )
-                    return None
-                return payload
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            log.exception("YouTube API request failed: %s", endpoint)
-            return None
+                    await asyncio.sleep(delay)
+                    continue
+                log.exception("YouTube API request failed after 3 attempts: %s", endpoint)
+                return None
+            except ValueError:
+                log.exception("YouTube API returned invalid JSON: %s", endpoint)
+                return None
+        return None
 
     async def fetch_video(self, video_id: str) -> dict[str, Any] | None:
         payload = await self.api_get("videos", {"part": "snippet,contentDetails,liveStreamingDetails", "id": video_id})
@@ -854,6 +884,29 @@ class YouTubeNotification(commands.Cog):
                             "UPDATE deliveries SET last_status=? WHERE guild_id=? AND video_id=?",
                             (delivery_item["status"], config["guild_id"], video_id),
                         )
+                    else:
+                        # A stale delivery row must not permanently suppress a new
+                        # Forum post when its previously recorded thread was deleted.
+                        guild = self.bot.get_guild(config["guild_id"])
+                        if guild is not None and guild.get_thread(delivery["thread_id"]) is None:
+                            try:
+                                await guild.fetch_channel(delivery["thread_id"])
+                            except discord.NotFound:
+                                log.warning(
+                                    "Recorded YouTube thread no longer exists; recreating: guild=%s video=%s thread=%s",
+                                    config["guild_id"], video_id, delivery["thread_id"],
+                                )
+                                self.database().execute(
+                                    "DELETE FROM deliveries WHERE guild_id=? AND video_id=?",
+                                    (config["guild_id"], video_id),
+                                )
+                                await self.create_forum_thread(config, delivery_item)
+                            except discord.HTTPException:
+                                # Transient API failures should not create duplicate threads.
+                                log.exception(
+                                    "Could not verify recorded YouTube thread: guild=%s video=%s thread=%s",
+                                    config["guild_id"], video_id, delivery["thread_id"],
+                                )
                     continue
 
                 should_create = delivery_item["status"] in {"upcoming", "live"}
@@ -974,18 +1027,34 @@ class YouTubeNotification(commands.Cog):
                 name=thread_name,
                 view=notification_layout(item, role_ids),
                 applied_tags=applied_tags,
-                allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+                allowed_mentions=discord.AllowedMentions(
+                    roles=True, users=False, everyone=False
+                ),
                 reason="YouTubeNotice automatic notification",
             )
-        except discord.HTTPException:
-            log.exception("Failed to create Forum thread in guild %s", guild.id)
+        except discord.HTTPException as exc:
+            log.exception(
+                "Failed to create Forum thread: guild=%s forum=%s video=%s status=%s",
+                guild.id, forum.id, item.get("video_id"), item.get("status"),
+            )
+            await self.report_operational_error(
+                item.get("channel_id", ""),
+                "forum_thread_create",
+                (
+                    "YouTube通知スレッドの作成に失敗しました。"
+                    f" guild_id={guild.id}, forum_id={forum.id}, "
+                    f"video_id={item.get('video_id')}, status={item.get('status')}"
+                ),
+                exception=exc,
+            )
             return
 
         self.database().execute(
-            """INSERT OR IGNORE INTO deliveries(guild_id, video_id, thread_id, last_status)
+            """INSERT OR REPLACE INTO deliveries(guild_id, video_id, thread_id, last_status)
                VALUES(?,?,?,?)""",
             (guild.id, item["video_id"], thread.id, item["status"]),
         )
+
 
     async def update_live_thread(
         self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
@@ -1017,11 +1086,16 @@ class YouTubeNotification(commands.Cog):
                 except discord.HTTPException:
                     log.exception("Could not rename YouTube thread %s", thread_id)
 
-            starter = await thread.fetch_message(thread.id)
-            await starter.edit(
-                content=None, embeds=[], view=notification_layout(item, role_ids),
-                allowed_mentions=discord.AllowedMentions(roles=False, users=False, everyone=False),
-            )
+            if not announce_start:
+                # Keep the original scheduled-slot post intact. A LIVE transition
+                # gets its own fresh LayoutView message below.
+                starter = await thread.fetch_message(thread.id)
+                await starter.edit(
+                    content=None, embeds=[], view=notification_layout(item),
+                    allowed_mentions=discord.AllowedMentions(
+                        roles=False, users=False, everyone=False
+                    ),
+                )
 
             if isinstance(forum, discord.ForumChannel):
                 old_channel = self.database().fetchone(
@@ -1054,12 +1128,8 @@ class YouTubeNotification(commands.Cog):
                     log.exception("Status/channel tag update failed for thread %s", thread_id)
 
             if announce_start:
-                announcement = "🔴 **LIVE／プレミア公開が開始されました！**"
-                if role_ids:
-                    mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
-                    announcement = f"{mentions}\n{announcement}"
                 await thread.send(
-                    announcement,
+                    view=notification_layout(item, role_ids),
                     allowed_mentions=discord.AllowedMentions(
                         roles=True, users=False, everyone=False
                     ),
