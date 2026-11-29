@@ -88,7 +88,7 @@ def resolve_notification_role_ids(
     return list(dict.fromkeys(role_id for role_id in role_ids if role_id))
 
 
-def notification_layout(item: dict[str, Any], notify_role_ids: list[int] | None = None) -> discord.ui.LayoutView:
+def notification_layout(item: dict[str, Any]) -> discord.ui.LayoutView:
     """Build the YouTube notification using Discord Components V2."""
     content_type = item.get("content_type", "horizontal")
     status = item.get("status", "video")
@@ -157,8 +157,6 @@ def notification_layout(item: dict[str, Any], notify_role_ids: list[int] | None 
     footer = f"-# YouTubeNotice ｜ {footer_date}" if footer_date else "-# YouTubeNotice"
     container.add_item(discord.ui.TextDisplay(footer))
 
-    for role_id in dict.fromkeys(notify_role_ids or []):
-        container.add_item(discord.ui.TextDisplay(f"<@&{role_id}>"))
     view.add_item(container)
     return view
 
@@ -972,20 +970,56 @@ class YouTubeNotification(commands.Cog):
         try:
             thread, _starter = await forum.create_thread(
                 name=thread_name,
-                view=notification_layout(item, role_ids),
+                view=notification_layout(item),
                 applied_tags=applied_tags,
-                allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
                 reason="YouTubeNotice automatic notification",
             )
-        except discord.HTTPException:
-            log.exception("Failed to create Forum thread in guild %s", guild.id)
+        except discord.HTTPException as exc:
+            log.exception(
+                "Failed to create Forum thread: guild=%s forum=%s video=%s status=%s",
+                guild.id, forum.id, item.get("video_id"), item.get("status"),
+            )
+            await self.report_operational_error(
+                item.get("channel_id", ""),
+                "forum_thread_create",
+                (
+                    "YouTube通知スレッドの作成に失敗しました。"
+                    f" guild_id={guild.id}, forum_id={forum.id}, "
+                    f"video_id={item.get('video_id')}, status={item.get('status')}"
+                ),
+                exception=exc,
+            )
             return
 
         self.database().execute(
-            """INSERT OR IGNORE INTO deliveries(guild_id, video_id, thread_id, last_status)
+            """INSERT OR REPLACE INTO deliveries(guild_id, video_id, thread_id, last_status)
                VALUES(?,?,?,?)""",
             (guild.id, item["video_id"], thread.id, item["status"]),
         )
+
+        if role_ids:
+            mention_content = " ".join(f"<@&{role_id}>" for role_id in role_ids)
+            try:
+                await thread.send(
+                    mention_content,
+                    allowed_mentions=discord.AllowedMentions(
+                        roles=True, users=False, everyone=False
+                    ),
+                )
+            except discord.HTTPException as exc:
+                log.exception(
+                    "Thread created but notification role ping failed: guild=%s thread=%s video=%s",
+                    guild.id, thread.id, item.get("video_id"),
+                )
+                await self.report_operational_error(
+                    item.get("channel_id", ""),
+                    "forum_thread_mention",
+                    (
+                        "YouTube通知スレッドは作成されましたが、ロールメンションに失敗しました。"
+                        f" thread_id={thread.id}, video_id={item.get('video_id')}"
+                    ),
+                    exception=exc,
+                )
 
     async def update_live_thread(
         self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
@@ -1019,7 +1053,7 @@ class YouTubeNotification(commands.Cog):
 
             starter = await thread.fetch_message(thread.id)
             await starter.edit(
-                content=None, embeds=[], view=notification_layout(item, role_ids),
+                content=None, embeds=[], view=notification_layout(item),
                 allowed_mentions=discord.AllowedMentions(roles=False, users=False, everyone=False),
             )
 
@@ -1055,8 +1089,8 @@ class YouTubeNotification(commands.Cog):
 
             if announce_start:
                 announcement = "🔴 **LIVE／プレミア公開が開始されました！**"
-                if role_ids:
-                    mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
+                mentions = " ".join(f"<@&{role_id}>" for role_id in role_ids)
+                if mentions:
                     announcement = f"{mentions}\n{announcement}"
                 await thread.send(
                     announcement,
