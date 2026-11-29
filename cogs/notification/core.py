@@ -455,8 +455,12 @@ class YouTubeNotification(commands.Cog):
             if target is None:
                 try:
                     target = await guild.fetch_channel(row["error_log_channel_id"])
-                except discord.HTTPException:
-                    log.warning("Configured error log channel unavailable: guild=%s channel=%s", guild_id, row["error_log_channel_id"])
+                except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+                    log.warning(
+                        "Configured error log channel unavailable: guild=%s channel=%s",
+                        guild_id, row["error_log_channel_id"],
+                        exc_info=True,
+                    )
                     continue
             detail = message[:2500]
             if exception is not None:
@@ -477,8 +481,13 @@ class YouTubeNotification(commands.Cog):
                        ON CONFLICT(guild_id,error_key) DO UPDATE SET last_sent_at=excluded.last_sent_at""",
                     (guild_id, error_key, now.isoformat()),
                 )
-            except discord.HTTPException:
-                log.exception("Could not send operational error report: guild=%s channel=%s", guild_id, row["error_log_channel_id"])
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+                # Error reporting must never raise a second exception and
+                # interrupt the original notification/reconciliation flow.
+                log.exception(
+                    "Could not send operational error report: guild=%s channel=%s",
+                    guild_id, row["error_log_channel_id"],
+                )
 
     async def resolve_channel_id(self, raw_value: str) -> str | None:
         """Resolve a channel ID, @handle, or supported YouTube channel URL."""
@@ -519,19 +528,34 @@ class YouTubeNotification(commands.Cog):
         if not API_KEY or not self.session:
             return None
         request_params = {**params, "key": API_KEY}
-        try:
-            async with self.session.get(f"{YOUTUBE_API}/{endpoint}", params=request_params) as response:
-                payload = await response.json(content_type=None)
-                if response.status != 200:
+        for attempt in range(3):
+            try:
+                async with self.session.get(
+                    f"{YOUTUBE_API}/{endpoint}", params=request_params
+                ) as response:
+                    payload = await response.json(content_type=None)
+                    if response.status != 200:
+                        log.warning(
+                            "YouTube API %s returned HTTP %s: %s",
+                            endpoint, response.status, str(payload)[:500],
+                        )
+                        return None
+                    return payload
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt < 2:
+                    delay = attempt + 1
                     log.warning(
-                        "YouTube API %s returned HTTP %s: %s",
-                        endpoint, response.status, str(payload)[:500],
+                        "YouTube API %s network request failed (%d/3): %s; retrying in %ds",
+                        endpoint, attempt + 1, type(exc).__name__, delay,
                     )
-                    return None
-                return payload
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            log.exception("YouTube API request failed: %s", endpoint)
-            return None
+                    await asyncio.sleep(delay)
+                    continue
+                log.exception("YouTube API request failed after 3 attempts: %s", endpoint)
+                return None
+            except ValueError:
+                log.exception("YouTube API returned invalid JSON: %s", endpoint)
+                return None
+        return None
 
     async def fetch_video(self, video_id: str) -> dict[str, Any] | None:
         payload = await self.api_get("videos", {"part": "snippet,contentDetails,liveStreamingDetails", "id": video_id})
