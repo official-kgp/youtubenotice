@@ -471,7 +471,9 @@ class YouTubeMemberPreferences(commands.Cog):
                 continue
             try:
                 user = self.bot.get_user(row["user_id"]) or await self.bot.fetch_user(row["user_id"])
-                await user.send(view=notification_layout(item))
+                await user.send(
+                    view=notification_layout(item, user_id=row["user_id"])
+                )
                 self.db.execute(
                     """INSERT OR IGNORE INTO user_notification_deliveries
                        (guild_id,user_id,video_id,event_kind,created_at)
