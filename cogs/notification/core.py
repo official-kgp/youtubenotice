@@ -89,7 +89,11 @@ def resolve_notification_role_ids(
 
 
 def notification_layout(
-    item: dict[str, Any], role_ids: list[int] | None = None
+    item: dict[str, Any],
+    role_ids: list[int] | None = None,
+    *,
+    announcement: str | None = None,
+    user_id: int | None = None,
 ) -> discord.ui.LayoutView:
     """Build the YouTube notification using Discord Components V2."""
 
@@ -139,6 +143,9 @@ def notification_layout(
 
 
     container.add_item(discord.ui.TextDisplay(f"-# {channel}"))
+    if announcement:
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay(announcement))
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
     container.add_item(discord.ui.TextDisplay(f"## {title_icon} ｜ {title}"))
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.large))
@@ -160,10 +167,13 @@ def notification_layout(
     footer = f"-# YouTubeNotice ｜ {footer_date}" if footer_date else "-# YouTubeNotice"
     container.add_item(discord.ui.TextDisplay(footer))
 
-    # Keep role mentions inside the LayoutView, at its very bottom.
-    if role_ids:
+    # Keep notification roles and the recipient mention inside the LayoutView.
+    footer_mentions = [f"<@&{role_id}>" for role_id in (role_ids or []) if role_id]
+    if user_id:
+        footer_mentions.append(f"<@{user_id}>")
+    if footer_mentions:
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(discord.ui.TextDisplay(" ".join(f"<@&{role_id}>" for role_id in role_ids)))
+        container.add_item(discord.ui.TextDisplay(" ".join(footer_mentions)))
 
     view.add_item(container)
     return view
@@ -1129,7 +1139,11 @@ class YouTubeNotification(commands.Cog):
 
             if announce_start:
                 await thread.send(
-                    view=notification_layout(item, role_ids),
+                    view=notification_layout(
+                        item,
+                        role_ids,
+                        announcement="🔴 **ライブ配信が開始されました！**",
+                    ),
                     allowed_mentions=discord.AllowedMentions(
                         roles=True, users=False, everyone=False
                     ),
