@@ -3,7 +3,7 @@ from __future__ import annotations
 import discord
 from discord.ext import commands
 
-from cogs.notification.core import notification_layout
+from cogs.common.layouts import live_start_layout, notification_layout
 
 
 TEST_TYPES = {
@@ -11,6 +11,7 @@ TEST_TYPES = {
     "premiere": ("プレミア公開", "upcoming", "premiere"),
     "horizontal": ("横動画", "video", "horizontal"),
     "short": ("Shorts", "video", "short"),
+    "live_start": ("LIVE開始メッセージ", "upcoming", "premiere"),
 }
 
 
@@ -117,11 +118,15 @@ class TestTypeSelect(discord.ui.Select):
             "thumbnail_url": "https://placehold.co/1280x720/png",
         }
         try:
-            await forum.create_thread(
+            thread, _starter = await forum.create_thread(
                 name=f"[TEST] {label} 通知",
                 view=notification_layout(item),
                 reason=f"YouTubeNotice owner-only {label} UI test",
             )
+            if key == "live_start":
+                await thread.send(
+                    view=live_start_layout({**item, "status": "live", "content_type": "live"})
+                )
             result = f"✅ **{label}** のテスト通知を {forum.mention} に投稿しました。"
             result += "\nYouTube API、通常の通知処理、通知履歴は使用していません。"
             await interaction.response.edit_message(view=TestNoticeView(result))

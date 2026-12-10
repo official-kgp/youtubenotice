@@ -19,6 +19,14 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 from cogs.common.database import Database
+from cogs.common.layouts import (
+    NO_PINGS,
+    PING_ROLES,
+    live_start_layout,
+    notification_layout,
+    resolve_notification_role_ids,
+    thread_name,
+)
 
 load_dotenv(dotenv_path="ci/.env")
 
@@ -46,137 +54,6 @@ ERROR_REPORT_COOLDOWN = timedelta(minutes=15)
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def youtube_timestamp(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return f"<t:{int(parsed.timestamp())}:F>"
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-VIDEO_CATEGORIES = {
-    "1": "映画とアニメ", "2": "自動車と乗り物", "10": "音楽",
-    "15": "ペットと動物", "17": "スポーツ", "19": "旅行とイベント",
-    "20": "ゲーム", "22": "ブログ", "23": "コメディ",
-    "24": "エンターテイメント", "25": "ニュースと政治",
-    "26": "ハウツーとスタイル", "27": "教育", "28": "科学と技術",
-    "29": "非営利団体と社会活動",
-}
-
-
-def resolve_notification_role_ids(
-    item: dict[str, Any],
-    config: Any,
-    *,
-    live_started: bool = False,
-) -> list[int]:
-    """Return the all-notification role and the role matching this event."""
-    role_ids = [config["all_notify_role_id"]]
-    if item.get("status") == "live" and live_started:
-        role_ids.append(config["live_notify_role_id"])
-    elif (
-        item.get("status") == "video"
-        and item.get("content_type") in {"horizontal", "short"}
-    ):
-        role_ids.append(config["video_notify_role_id"])
-    return list(dict.fromkeys(role_id for role_id in role_ids if role_id))
-
-
-def notification_layout(
-    item: dict[str, Any],
-    role_ids: list[int] | None = None,
-    *,
-    announcement: str | None = None,
-    user_id: int | None = None,
-) -> discord.ui.LayoutView:
-    """Build the YouTube notification using Discord Components V2."""
-
-    content_type = item.get("content_type", "horizontal")
-    status = item.get("status", "video")
-
-    type_labels = {
-        "short": "SHORTS",
-        "horizontal": "VIDEO",
-        "live": "LIVE",
-        "premiere": "PREMIERE",
-    }
-    status_label = "LIVE" if status == "live" else "配信予定" if status == "upcoming" else "アーカイブ" if status == "archive" else "公開"
-    title_icon = (
-        "<:Video_Schedule:1574818195288760410>" if status == "upcoming"
-        else "<:Live_Streaming:1574813059036221445>" if status == "live"
-        else "<:Archive:1574816935131217990>" if status == "archive"
-        else "<:Youtube_Shorts:1574814556369330288>" if content_type == "short"
-        else "<:Youtube_Video:1574814296158900284>"
-    )
-    stream_date = (
-        youtube_timestamp(item.get("actual_start_time"))
-        if status == "live"
-        else youtube_timestamp(item.get("published_at"))
-        if status == "video"
-        else None
-    )
-    scheduled_date = (
-        youtube_timestamp(item.get("scheduled_start_time"))
-        if status == "upcoming"
-        else None
-    )
-    category = VIDEO_CATEGORIES.get(str(item.get("category_id") or ""), "未分類")
-    title = discord.utils.escape_markdown(item.get("title") or "タイトル未取得")[:240]
-    channel = discord.utils.escape_markdown(item.get("channel_title") or "YouTube")[:100]
-    thumbnail = item.get("thumbnail_url") or f"https://i.ytimg.com/vi/{item['video_id']}/hqdefault.jpg"
-
-    info = [f"ステータス：{status_label}"]
-    if stream_date:
-        info.append(f"配信日：{stream_date}")
-    if scheduled_date:
-        info.append(f"配信予定日：{scheduled_date}")
-    info.append(f"ジャンル：{category}")
-
-    view = discord.ui.LayoutView(timeout=None)
-    container = discord.ui.Container(accent_colour=discord.Colour.red())
-
-
-    container.add_item(discord.ui.TextDisplay(f"-# {channel}"))
-    if announcement:
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(discord.ui.TextDisplay(announcement))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-    container.add_item(discord.ui.TextDisplay(f"## {title_icon} ｜ {title}"))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.large))
-    container.add_item(discord.ui.TextDisplay("\n".join(info)))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.large))
-    container.add_item(discord.ui.MediaGallery(
-        discord.MediaGalleryItem(thumbnail, description="YouTube thumbnail")
-    ))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.large))
-    container.add_item(discord.ui.ActionRow(
-        discord.ui.Button(
-            label="YouTubeを開く",
-            style=discord.ButtonStyle.link,
-            url=f"https://www.youtube.com/watch?v={item['video_id']}",
-        )
-    ))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-    footer_date = stream_date or scheduled_date
-    footer = f"-# YouTubeNotice ｜ {footer_date}" if footer_date else "-# YouTubeNotice"
-    container.add_item(discord.ui.TextDisplay(footer))
-
-    # Keep notification roles and the recipient mention inside the LayoutView.
-    footer_mentions = [f"<@&{role_id}>" for role_id in (role_ids or []) if role_id]
-    if user_id:
-        footer_mentions.append(f"<@{user_id}>")
-    if footer_mentions:
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(discord.ui.TextDisplay(" ".join(footer_mentions)))
-
-    view.add_item(container)
-    return view
 
 
 class YouTubeNotification(commands.Cog):
@@ -897,26 +774,9 @@ class YouTubeNotification(commands.Cog):
                     else:
                         # A stale delivery row must not permanently suppress a new
                         # Forum post when its previously recorded thread was deleted.
-                        guild = self.bot.get_guild(config["guild_id"])
-                        if guild is not None and guild.get_thread(delivery["thread_id"]) is None:
-                            try:
-                                await guild.fetch_channel(delivery["thread_id"])
-                            except discord.NotFound:
-                                log.warning(
-                                    "Recorded YouTube thread no longer exists; recreating: guild=%s video=%s thread=%s",
-                                    config["guild_id"], video_id, delivery["thread_id"],
-                                )
-                                self.database().execute(
-                                    "DELETE FROM deliveries WHERE guild_id=? AND video_id=?",
-                                    (config["guild_id"], video_id),
-                                )
-                                await self.create_forum_thread(config, delivery_item)
-                            except discord.HTTPException:
-                                # Transient API failures should not create duplicate threads.
-                                log.exception(
-                                    "Could not verify recorded YouTube thread: guild=%s video=%s thread=%s",
-                                    config["guild_id"], video_id, delivery["thread_id"],
-                                )
+                        await self.recreate_missing_thread(
+                            config, delivery["thread_id"], delivery_item
+                        )
                     continue
 
                 should_create = delivery_item["status"] in {"upcoming", "live"}
@@ -1027,19 +887,14 @@ class YouTubeNotification(commands.Cog):
             forum, guild.id, item["channel_id"], item.get("channel_title", "YouTube"),
             item.get("content_type", "horizontal"),
         )
-        thread_name = discord.utils.escape_markdown(item["title"])[:90].strip()
-        if not thread_name:
-            thread_name = f"YouTube {item['video_id']}"
         role_ids = resolve_notification_role_ids(item, config)
 
         try:
             thread, _starter = await forum.create_thread(
-                name=thread_name,
+                name=thread_name(item),
                 view=notification_layout(item, role_ids),
                 applied_tags=applied_tags,
-                allowed_mentions=discord.AllowedMentions(
-                    roles=True, users=False, everyone=False
-                ),
+                allowed_mentions=PING_ROLES,
                 reason="YouTubeNotice automatic notification",
             )
         except discord.HTTPException as exc:
@@ -1065,96 +920,143 @@ class YouTubeNotification(commands.Cog):
             (guild.id, item["video_id"], thread.id, item["status"]),
         )
 
-
-    async def update_live_thread(
-        self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
-    ) -> bool:
+    async def recreate_missing_thread(
+        self, config: Any, thread_id: int, item: dict[str, Any]
+    ) -> None:
+        """Recreate a Forum post only when its recorded thread is confirmed deleted."""
         guild = self.bot.get_guild(config["guild_id"])
-        if guild is None:
-            return False
+        if guild is None or guild.get_thread(thread_id) is not None:
+            return
+        try:
+            await guild.fetch_channel(thread_id)
+        except discord.NotFound:
+            log.warning(
+                "Recorded YouTube thread no longer exists; recreating: guild=%s video=%s thread=%s",
+                guild.id, item["video_id"], thread_id,
+            )
+            self.database().execute(
+                "DELETE FROM deliveries WHERE guild_id=? AND video_id=?",
+                (guild.id, item["video_id"]),
+            )
+            await self.create_forum_thread(config, item)
+        except discord.HTTPException:
+            # Transient API failures should not create duplicate threads.
+            log.exception(
+                "Could not verify recorded YouTube thread: guild=%s video=%s thread=%s",
+                guild.id, item["video_id"], thread_id,
+            )
 
+    async def fetch_delivery_thread(
+        self, guild: discord.Guild, thread_id: int
+    ) -> discord.Thread | None:
         thread = guild.get_thread(thread_id)
         if thread is None:
             try:
                 fetched = await guild.fetch_channel(thread_id)
-                thread = fetched if isinstance(fetched, discord.Thread) else None
             except discord.HTTPException:
                 log.warning("Could not fetch existing YouTube thread %s", thread_id)
-                return False
+                return None
+            thread = fetched if isinstance(fetched, discord.Thread) else None
+        if thread is not None and thread.archived and not thread.locked:
+            # Scheduled streams often outlive the Forum auto-archive window;
+            # archived threads reject edits until they are reopened.
+            try:
+                await thread.edit(archived=False, reason="YouTubeNotice status update")
+            except discord.HTTPException:
+                log.warning("Could not unarchive YouTube thread %s", thread_id, exc_info=True)
+        return thread
+
+    async def rename_thread(self, thread: discord.Thread, item: dict[str, Any]) -> None:
+        new_name = thread_name(item)
+        if thread.name == new_name:
+            return
+        try:
+            await thread.edit(name=new_name, reason="YouTubeNotice video title update")
+        except discord.HTTPException:
+            log.exception("Could not rename YouTube thread %s", thread.id)
+
+    async def refresh_starter_message(
+        self, thread: discord.Thread, item: dict[str, Any], role_ids: list[int]
+    ) -> None:
+        """Re-render the starter card while keeping its footer mentions, without re-pinging."""
+        try:
+            starter = thread.starter_message or await thread.fetch_message(thread.id)
+        except discord.NotFound:
+            log.warning("Starter message of YouTube thread %s was deleted; skipping refresh.", thread.id)
+            return
+        await starter.edit(
+            content=None, embeds=[], view=notification_layout(item, role_ids),
+            allowed_mentions=NO_PINGS,
+        )
+
+    async def sync_thread_tags(
+        self, forum: discord.ForumChannel, thread: discord.Thread, item: dict[str, Any]
+    ) -> None:
+        guild_id = forum.guild.id
+        old_channel = self.database().fetchone(
+            "SELECT channel_tag_id FROM tracked_channels WHERE guild_id=? AND channel_id=?",
+            (guild_id, item["channel_id"]),
+        )
+        old_config = self.database().fetchone(
+            """SELECT short_tag_id, horizontal_tag_id, live_tag_id,
+                      premiere_tag_id, archive_tag_id
+               FROM guild_config WHERE guild_id=?""",
+            (guild_id,),
+        )
+        managed_tag_ids = {
+            row["channel_tag_id"] for row in [old_channel] if row and row["channel_tag_id"]
+        }
+        if old_config:
+            managed_tag_ids.update(
+                old_config[key] for key in old_config.keys() if old_config[key] is not None
+            )
+        target_tags = await self.ensure_forum_tags(
+            forum, guild_id, item["channel_id"], item.get("channel_title", "YouTube"),
+            item.get("content_type", "horizontal"),
+        )
+        kept_tags = [tag for tag in thread.applied_tags if tag.id not in managed_tag_ids]
+        merged = list({tag.id: tag for tag in [*kept_tags, *target_tags]}.values())
+        if [tag.id for tag in thread.applied_tags] == [tag.id for tag in merged[:5]]:
+            return
+        try:
+            await thread.edit(applied_tags=merged[:5])
+        except discord.HTTPException:
+            log.exception("Status/channel tag update failed for thread %s", thread.id)
+
+    async def update_live_thread(
+        self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
+    ) -> bool:
+        """Update an existing Forum post: title, starter card, tags, then LIVE-start post."""
+        guild = self.bot.get_guild(config["guild_id"])
+        if guild is None:
+            return False
+        thread = await self.fetch_delivery_thread(guild, thread_id)
         if thread is None:
             return False
 
-        role_ids = resolve_notification_role_ids(
-            item, config, live_started=announce_start
-        )
+        role_ids = resolve_notification_role_ids(item, config)
         forum = guild.get_channel(config["forum_id"])
         try:
-            new_name = discord.utils.escape_markdown(item.get("title") or "YouTube")[:90].strip()
-            if new_name and thread.name != new_name:
-                try:
-                    await thread.edit(name=new_name, reason="YouTubeNotice video title update")
-                except discord.HTTPException:
-                    log.exception("Could not rename YouTube thread %s", thread_id)
-
+            await self.rename_thread(thread, item)
             if not announce_start:
-                # Keep the original scheduled-slot post intact. A LIVE transition
-                # gets its own fresh LayoutView message below.
-                starter = await thread.fetch_message(thread.id)
-                await starter.edit(
-                    content=None, embeds=[], view=notification_layout(item),
-                    allowed_mentions=discord.AllowedMentions(
-                        roles=False, users=False, everyone=False
-                    ),
-                )
-
+                # On the LIVE transition the scheduled-slot post is kept as-is and
+                # a dedicated LIVE-start post is sent below instead.
+                await self.refresh_starter_message(thread, item, role_ids)
             if isinstance(forum, discord.ForumChannel):
-                old_channel = self.database().fetchone(
-                    "SELECT channel_tag_id FROM tracked_channels WHERE guild_id=? AND channel_id=?",
-                    (guild.id, item["channel_id"]),
-                )
-                old_config = self.database().fetchone(
-                    """SELECT short_tag_id, horizontal_tag_id, live_tag_id,
-                              premiere_tag_id, archive_tag_id
-                       FROM guild_config WHERE guild_id=?""",
-                    (guild.id,),
-                )
-                old_tag_ids = {
-                    row["channel_tag_id"] for row in [old_channel] if row and row["channel_tag_id"]
-                }
-                if old_config:
-                    old_tag_ids.update(
-                        old_config[key] for key in old_config.keys()
-                        if old_config[key] is not None
-                    )
-                target_tags = await self.ensure_forum_tags(
-                    forum, guild.id, item["channel_id"], item.get("channel_title", "YouTube"),
-                    item.get("content_type", "horizontal"),
-                )
-                tags = [tag for tag in thread.applied_tags if tag.id not in old_tag_ids]
-                merged = list({tag.id: tag for tag in [*tags, *target_tags]}.values())
-                try:
-                    await thread.edit(applied_tags=merged[:5])
-                except discord.HTTPException:
-                    log.exception("Status/channel tag update failed for thread %s", thread_id)
-
+                await self.sync_thread_tags(forum, thread, item)
             if announce_start:
                 await thread.send(
-                    view=notification_layout(
-                        item,
-                        role_ids,
-                        announcement="🔴 **ライブ配信が開始されました！**",
-                    ),
-                    allowed_mentions=discord.AllowedMentions(
-                        roles=True, users=False, everyone=False
-                    ),
+                    view=live_start_layout(item, role_ids),
+                    allowed_mentions=PING_ROLES,
                 )
             return True
-        except discord.HTTPException:
+        except discord.HTTPException as exc:
             log.exception("Failed to update YouTube thread %s", thread_id)
             await self.report_operational_error(
                 item.get("channel_id", ""),
                 "forum_thread_update",
                 f"フォーラム投稿の更新に失敗しました。thread_id={thread_id}, video_id={item.get('video_id')}",
+                exception=exc,
             )
             return False
         except Exception as exc:
@@ -1166,7 +1068,6 @@ class YouTubeNotification(commands.Cog):
                 exception=exc,
             )
             return False
-
     async def test_latest_video(self, guild_id: int, channel_id: str) -> tuple[bool, str]:
         """Fetch one latest upload through YouTube API and run the normal delivery path."""
         if not API_KEY:

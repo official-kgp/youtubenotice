@@ -9,6 +9,8 @@ from typing import Any
 import discord
 from discord.ext import commands
 
+from cogs.common.layouts import notification_layout
+
 log = logging.getLogger("youtubenotice.preferences")
 
 CATEGORIES = {
@@ -452,8 +454,6 @@ class YouTubeMemberPreferences(commands.Cog):
                FROM user_notification_preferences WHERE guild_id=? AND channel_id=?""",
             (guild_id, item["channel_id"]),
         )
-        from cogs.notification.core import notification_layout
-
         for row in rows:
             enabled = (
                 bool(row["dm"]) or bool(row["all_notifications"])
