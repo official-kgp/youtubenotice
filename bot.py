@@ -35,7 +35,7 @@ class MyBot(commands.Bot):
                     if filename.endswith(".py") and filename != "__init__.py":
                         rel_path = os.path.relpath(os.path.join(root, filename), ".")
                         # Shared utility modules are imported by Cogs, not loaded as extensions.
-                        if rel_path == os.path.join("cogs", "common", "database.py"):
+                        if os.path.dirname(rel_path) == os.path.join("cogs", "common"):
                             continue
                         cog_name = rel_path.replace(os.sep, ".")[:-3]
 
