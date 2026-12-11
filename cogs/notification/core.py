@@ -20,8 +20,8 @@ from dotenv import load_dotenv
 
 from cogs.common.database import Database
 from cogs.common.layouts import (
-    NO_PINGS,
     PING_ROLES,
+    legacy_card_details,
     live_start_layout,
     notification_layout,
     resolve_notification_role_ids,
@@ -65,6 +65,7 @@ class YouTubeNotification(commands.Cog):
         self.session: aiohttp.ClientSession | None = None
         self.web_runner: web.AppRunner | None = None
         self.process_lock = asyncio.Lock()
+        self.layout_refresh_lock = asyncio.Lock()
         self.pending_subscriptions: dict[str, datetime] = {}
         self.pending_unsubscribes: dict[str, datetime] = {}
         self._startup_renewal = True
@@ -678,8 +679,9 @@ class YouTubeNotification(commands.Cog):
                 """INSERT INTO videos(
                        video_id, channel_id, title, channel_title, status,
                        published_at, notification_eligible, updated_at,
-                       actual_start_time, actual_end_time, scheduled_start_time, content_type
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                       actual_start_time, actual_end_time, scheduled_start_time, content_type,
+                       thumbnail_url, category_id
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(video_id) DO UPDATE SET
                    title=excluded.title,
                    channel_title=excluded.channel_title,
@@ -690,12 +692,15 @@ class YouTubeNotification(commands.Cog):
                    actual_end_time=COALESCE(excluded.actual_end_time, videos.actual_end_time),
                    scheduled_start_time=COALESCE(excluded.scheduled_start_time, videos.scheduled_start_time),
                    content_type=excluded.content_type,
+                   thumbnail_url=COALESCE(excluded.thumbnail_url, videos.thumbnail_url),
+                   category_id=COALESCE(excluded.category_id, videos.category_id),
                    updated_at=excluded.updated_at""",
                 (
                     video_id, channel_id, item["title"], item["channel_title"],
                     item["status"], item.get("published_at"), int(eligible), utc_now(),
                     item.get("actual_start_time"), item.get("actual_end_time"),
                     item.get("scheduled_start_time"), item.get("content_type"),
+                    item.get("thumbnail_url"), item.get("category_id"),
                 ),
             )
 
@@ -887,7 +892,7 @@ class YouTubeNotification(commands.Cog):
             forum, guild.id, item["channel_id"], item.get("channel_title", "YouTube"),
             item.get("content_type", "horizontal"),
         )
-        role_ids = resolve_notification_role_ids(item, config)
+        role_ids = await self.notification_role_ids(guild, item, config)
 
         try:
             thread, _starter = await forum.create_thread(
@@ -978,7 +983,11 @@ class YouTubeNotification(commands.Cog):
     async def refresh_starter_message(
         self, thread: discord.Thread, item: dict[str, Any], role_ids: list[int]
     ) -> None:
-        """Re-render the starter card while keeping its footer mentions, without re-pinging."""
+        """Re-render the starter card while keeping its footer mentions.
+
+        Discord never sends notifications for mentions added by an edit, but the
+        mentions must still be parsed so clients can resolve the roles.
+        """
         try:
             starter = thread.starter_message or await thread.fetch_message(thread.id)
         except discord.NotFound:
@@ -986,7 +995,7 @@ class YouTubeNotification(commands.Cog):
             return
         await starter.edit(
             content=None, embeds=[], view=notification_layout(item, role_ids),
-            allowed_mentions=NO_PINGS,
+            allowed_mentions=PING_ROLES,
         )
 
     async def sync_thread_tags(
@@ -1034,7 +1043,7 @@ class YouTubeNotification(commands.Cog):
         if thread is None:
             return False
 
-        role_ids = resolve_notification_role_ids(item, config)
+        role_ids = await self.notification_role_ids(guild, item, config)
         forum = guild.get_channel(config["forum_id"])
         try:
             await self.rename_thread(thread, item)
@@ -1068,6 +1077,138 @@ class YouTubeNotification(commands.Cog):
                 exception=exc,
             )
             return False
+    async def notification_role_ids(
+        self, guild: discord.Guild, item: dict[str, Any], config: Any
+    ) -> list[int]:
+        """Resolve mention roles, dropping roles deleted from the guild (shown as unknown-role)."""
+        role_ids = resolve_notification_role_ids(item, config)
+        missing = [role_id for role_id in role_ids if guild.get_role(role_id) is None]
+        if missing:
+            log.warning("Configured notification roles not found: guild=%s roles=%s", guild.id, missing)
+            await self.report_operational_error(
+                item.get("channel_id", ""),
+                "notification_role_missing",
+                (
+                    "設定されている通知ロールがサーバーに存在しないため、メンションから除外しました。"
+                    f" role_ids={', '.join(map(str, missing))}\n"
+                    "YN!youtubectrl の「通知ロール」で再設定してください。"
+                ),
+            )
+        return [role_id for role_id in role_ids if role_id not in missing]
+
+    @staticmethod
+    def stored_item(row: Any) -> dict[str, Any]:
+        """Rebuild a notification item from the database without calling the YouTube API."""
+        status = row["last_status"]
+        return {
+            "video_id": row["video_id"],
+            "channel_id": row["channel_id"],
+            "title": row["title"],
+            "channel_title": row["channel_title"],
+            "status": status,
+            "content_type": "archive" if status == "archive" else row["content_type"] or "horizontal",
+            "published_at": row["published_at"],
+            "actual_start_time": row["actual_start_time"],
+            "actual_end_time": row["actual_end_time"],
+            "scheduled_start_time": row["scheduled_start_time"],
+            "thumbnail_url": row["thumbnail_url"],
+            "category_id": row["category_id"],
+        }
+
+    async def refresh_thread_layout(
+        self, guild: discord.Guild, config: Any, row: Any
+    ) -> str:
+        """Re-render one delivered thread with the current layouts. Returns a result key."""
+        thread = guild.get_thread(row["thread_id"])
+        if thread is None:
+            try:
+                fetched = await guild.fetch_channel(row["thread_id"])
+            except discord.NotFound:
+                return "missing"
+            thread = fetched if isinstance(fetched, discord.Thread) else None
+        if thread is None:
+            return "missing"
+        if thread.locked:
+            return "locked"
+
+        was_archived = thread.archived
+        if was_archived:
+            await thread.edit(archived=False, reason="YouTubeNotice layout refresh")
+        try:
+            try:
+                starter = await thread.fetch_message(thread.id)
+            except discord.NotFound:
+                starter = None
+            item = self.stored_item(row)
+            if starter is not None:
+                legacy = legacy_card_details(starter)
+                item["thumbnail_url"] = item["thumbnail_url"] or legacy.get("thumbnail_url")
+                item["category_id"] = item["category_id"] or legacy.get("category_id")
+                await starter.edit(
+                    content=None, embeds=[],
+                    view=notification_layout(item, await self.notification_role_ids(guild, item, config)),
+                    allowed_mentions=PING_ROLES,
+                )
+
+            if item["status"] in {"live", "archive"} and self.bot.user is not None:
+                live_item = {**item, "status": "live", "content_type": "live"}
+                live_view_roles = await self.notification_role_ids(guild, live_item, config)
+                async for message in thread.history(limit=50, oldest_first=True):
+                    if (
+                        message.id != thread.id
+                        and message.author.id == self.bot.user.id
+                        and message.components
+                    ):
+                        await message.edit(
+                            content=None, embeds=[],
+                            view=live_start_layout(live_item, live_view_roles),
+                            allowed_mentions=PING_ROLES,
+                        )
+        finally:
+            if was_archived:
+                try:
+                    await thread.edit(archived=True, reason="YouTubeNotice layout refresh")
+                except discord.HTTPException:
+                    log.warning("Could not re-archive YouTube thread %s", thread.id, exc_info=True)
+        return "updated" if starter is not None else "missing"
+
+    async def refresh_guild_layouts(self, guild_id: int) -> tuple[bool, str]:
+        """Bring every delivered notification in a guild to the latest layout (no API calls)."""
+        guild = self.bot.get_guild(guild_id)
+        config = self.database().fetchone(
+            """SELECT guild_id, forum_id, live_notify_role_id, video_notify_role_id,
+                      all_notify_role_id
+               FROM guild_config WHERE guild_id=?""",
+            (guild_id,),
+        )
+        if guild is None or config is None:
+            return False, "通知先フォーラムが設定されていません。"
+        if self.layout_refresh_lock.locked():
+            return False, "表示形式の更新は既に実行中です。完了までお待ちください。"
+
+        async with self.layout_refresh_lock:
+            rows = self.database().fetchall(
+                """SELECT d.thread_id, d.last_status, v.*
+                   FROM deliveries d JOIN videos v ON v.video_id=d.video_id
+                   WHERE d.guild_id=? ORDER BY d.created_at DESC""",
+                (guild_id,),
+            )
+            results = {"updated": 0, "missing": 0, "locked": 0, "failed": 0}
+            for row in rows:
+                try:
+                    async with self.process_lock:
+                        results[await self.refresh_thread_layout(guild, config, row)] += 1
+                except discord.HTTPException:
+                    log.exception("Layout refresh failed for thread %s", row["thread_id"])
+                    results["failed"] += 1
+                await asyncio.sleep(0.5)
+
+        message = (
+            f"表示形式を更新しました：{results['updated']}件"
+            f"（スレッド/投稿なし {results['missing']}件・ロック中 {results['locked']}件・失敗 {results['failed']}件）"
+        )
+        return results["failed"] == 0, message
+
     async def test_latest_video(self, guild_id: int, channel_id: str) -> tuple[bool, str]:
         """Fetch one latest upload through YouTube API and run the normal delivery path."""
         if not API_KEY:

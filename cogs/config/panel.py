@@ -108,6 +108,10 @@ class ConfigCategorySelect(discord.ui.Select):
             discord.SelectOption(label="エラーログ送信先", value="errorlog", emoji="🧾"),
             discord.SelectOption(label="メンバー向け通知パネル", value="memberpanel", emoji="📨"),
             discord.SelectOption(label="監視チャンネル", value="channels", emoji="📺"),
+            discord.SelectOption(
+                label="通知の表示形式を最新に更新", value="refresh_layout", emoji="🔄",
+                description="YouTube APIを使わず、既存の通知を現在のLayoutViewで再描画します",
+            ),
         ]
         super().__init__(placeholder="変更する設定カテゴリーを選択してください",
                          options=options, min_values=1, max_values=1,
@@ -116,6 +120,9 @@ class ConfigCategorySelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if not is_config_admin(interaction, self.guild_id):
             await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        if self.values[0] == "refresh_layout":
+            await self.cog.run_layout_refresh(interaction)
             return
         await interaction.response.edit_message(
             view=make_config_detail_view(self.cog, interaction.guild.id, self.values[0])
@@ -510,6 +517,25 @@ class YouTubeConfig(commands.Cog):
         else:
             await self.refresh_panel(interaction)
         await interaction.followup.send("✅ " + ID_FIELDS[field] + "を更新しました。")
+
+    async def run_layout_refresh(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        core = self.bot.get_cog("YouTubeNotification")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if guild is None or core is None:
+            await interaction.followup.send("通知コアが起動していません。", ephemeral=True)
+            return
+        try:
+            ok, result = await core.refresh_guild_layouts(guild.id)
+        except Exception:
+            log.exception("Layout refresh failed for guild %s.", guild.id)
+            ok, result = False, "表示形式の更新中にエラーが発生しました。Botログを確認してください。"
+        try:
+            # Reset the dropdown so the same option can be selected again.
+            await self.refresh_panel(interaction)
+        except discord.HTTPException:
+            log.warning("Could not reset config panel after layout refresh.", exc_info=True)
+        await interaction.followup.send(("✅ " if ok else "❌ ") + result, ephemeral=True)
 
     async def run_channel_operation(self, interaction: discord.Interaction, action: str):
         guild = interaction.guild

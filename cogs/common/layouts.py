@@ -164,3 +164,25 @@ def live_start_layout(
     container.add_item(_watch_button(item, "YouTube Liveで視聴する"))
     _add_mention_footer(container, role_ids, None)
     return _wrap(container)
+
+
+def _iter_components(components: list[Any]):
+    for component in components:
+        yield component
+        yield from _iter_components(getattr(component, "children", None) or [])
+
+
+def legacy_card_details(message: discord.Message) -> dict[str, Any]:
+    """Recover API-only fields (genre, thumbnail) from an already posted card."""
+    details: dict[str, Any] = {}
+    category_ids = {name: category_id for category_id, name in VIDEO_CATEGORIES.items()}
+    for component in _iter_components(list(message.components)):
+        if isinstance(component, discord.components.TextDisplay):
+            for line in component.content.splitlines():
+                if line.startswith("ジャンル："):
+                    category_id = category_ids.get(line.removeprefix("ジャンル：").strip())
+                    if category_id:
+                        details["category_id"] = category_id
+        elif isinstance(component, discord.components.MediaGalleryComponent) and component.items:
+            details["thumbnail_url"] = component.items[0].media.url
+    return details
