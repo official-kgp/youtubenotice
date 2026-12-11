@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from cogs.common.database import Database
 from cogs.common.layouts import (
     PING_ROLES,
+    is_live_start_message,
     legacy_card_details,
     live_start_layout,
     notification_layout,
@@ -1153,11 +1154,11 @@ class YouTubeNotification(commands.Cog):
             if item["status"] in {"live", "archive"} and self.bot.user is not None:
                 live_item = {**item, "status": "live", "content_type": "live"}
                 live_view_roles = await self.notification_role_ids(guild, live_item, config)
-                async for message in thread.history(limit=50, oldest_first=True):
+                async for message in thread.history(limit=None, oldest_first=True):
                     if (
                         message.id != thread.id
                         and message.author.id == self.bot.user.id
-                        and message.components
+                        and is_live_start_message(message)
                     ):
                         await message.edit(
                             content=None, embeds=[],

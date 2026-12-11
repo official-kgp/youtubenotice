@@ -186,3 +186,14 @@ def legacy_card_details(message: discord.Message) -> dict[str, Any]:
         elif isinstance(component, discord.components.MediaGalleryComponent) and component.items:
             details["thumbnail_url"] = component.items[0].media.url
     return details
+
+
+def is_live_start_message(message: discord.Message) -> bool:
+    """True for LIVE-start posts of any past format (plain text or LayoutView)."""
+    texts = [message.content or ""]
+    texts += [
+        component.content
+        for component in _iter_components(list(message.components))
+        if isinstance(component, discord.components.TextDisplay)
+    ]
+    return any("開始されました" in text for text in texts)
