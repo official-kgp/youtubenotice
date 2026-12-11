@@ -130,7 +130,10 @@ class Database:
             self.connection.execute(
                 "ALTER TABLE videos ADD COLUMN notification_eligible INTEGER NOT NULL DEFAULT 1"
             )
-        for column in ("actual_start_time", "actual_end_time", "scheduled_start_time", "content_type"):
+        for column in (
+            "actual_start_time", "actual_end_time", "scheduled_start_time", "content_type",
+            "thumbnail_url", "category_id",
+        ):
             if column not in video_columns:
                 self.connection.execute(f"ALTER TABLE videos ADD COLUMN {column} TEXT")
         tracked_columns = {
