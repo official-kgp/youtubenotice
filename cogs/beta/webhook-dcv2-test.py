@@ -274,8 +274,8 @@ class WebhookDCV2Test(commands.Cog):
             f"Message ID: {sent_message.id}\n"
             f"Channel ID: {sent_message.channel.id}\n"
             + (f"Thread ID: {target_thread.id}\n\n" if target_thread is not None else "\n")
-            "URLボタンから風真いろはさんのYouTubeチャンネルを開けることを確認してください。\n"
-            "URLボタンはDiscord側で処理されるため、Botの永続View登録や再起動後のInteraction復旧は必要ありません。"
+            + "URLボタンから風真いろはさんのYouTubeチャンネルを開けることを確認してください。\n"
+            + "URLボタンはDiscord側で処理されるため、Botの永続View登録や再起動後のInteraction復旧は必要ありません。"
         )
 
 
