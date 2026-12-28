@@ -162,6 +162,70 @@ class WebhookDCV2Test(commands.Cog):
             )
             return
 
+        # Webhookの送信先チャンネルを取得し、フォーラムかどうか判定する。
+        try:
+            destination = await self.bot.fetch_channel(webhook_info.channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await dm_channel.send(
+                "Webhookの送信先チャンネルをBotから確認できませんでした。"
+                "Botにチャンネル閲覧権限があるか確認してください。"
+            )
+            return
+
+        target_thread: discord.Thread | None = None
+        if isinstance(destination, discord.ForumChannel):
+            await dm_channel.send(
+                "## フォーラムチャンネルを検出しました。\\n"
+                f"**チャンネル:** {destination.name}（{destination.id}）\\n\\n"
+                "Webhookで投稿する既存スレッドのIDを送信してください。\\n"
+                "スレッドのURLではなく、URL末尾のスレッドIDだけを入力してください。"
+            )
+
+            try:
+                thread_message = await self.bot.wait_for(
+                    "message",
+                    check=message_check,
+                    timeout=180,
+                )
+            except asyncio.TimeoutError:
+                await dm_channel.send("スレッドIDの入力期限を過ぎました。送信を中止しました。")
+                return
+
+            thread_id_text = thread_message.content.strip()
+            try:
+                await thread_message.delete()
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                pass
+
+            if not thread_id_text.isdecimal():
+                await dm_channel.send("スレッドIDは数字のみで入力してください。送信を中止しました。")
+                return
+
+            try:
+                fetched_thread = await self.bot.fetch_channel(int(thread_id_text))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await dm_channel.send(
+                    "指定されたスレッドを取得できませんでした。IDとBotの閲覧権限を確認してください。"
+                )
+                return
+
+            if not isinstance(fetched_thread, discord.Thread):
+                await dm_channel.send("指定されたIDはスレッドではありません。送信を中止しました。")
+                return
+
+            if fetched_thread.parent_id != destination.id:
+                await dm_channel.send(
+                    "指定されたスレッドは、このWebhookの送信先フォーラムに属していません。"
+                    "送信を中止しました。"
+                )
+                return
+
+            target_thread = fetched_thread
+            await dm_channel.send(
+                "スレッドを確認しました。\\n"
+                f"**スレッド名:** {discord.utils.escape_markdown(fetched_thread.name)}\\n"
+                f"**Thread ID:** {fetched_thread.id}"
+            )
         embed = discord.Embed(
             title="Webhook送信確認",
             description=(
@@ -184,6 +248,7 @@ class WebhookDCV2Test(commands.Cog):
         try:
             sent_message = await webhook.send(
                 view=WebhookTestLayoutView(),
+                thread=target_thread,
                 wait=True,
             )
         except discord.HTTPException as error:
