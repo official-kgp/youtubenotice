@@ -59,8 +59,20 @@ CREATE TABLE IF NOT EXISTS deliveries (
     video_id TEXT NOT NULL,
     thread_id INTEGER NOT NULL,
     last_status TEXT NOT NULL,
+    webhook_url TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (guild_id, video_id)
+);
+
+-- One incoming webhook per monitored YouTube channel and guild.
+CREATE TABLE IF NOT EXISTS channel_webhooks (
+    guild_id INTEGER NOT NULL,
+    channel_id TEXT NOT NULL,
+    webhook_id INTEGER NOT NULL,
+    webhook_name TEXT,
+    webhook_url TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, channel_id)
 );
 
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -166,6 +178,11 @@ class Database:
                 # Older SQLite builds may not support DROP COLUMN. The legacy
                 # value has still been migrated and the application no longer reads it.
                 pass
+        delivery_columns = {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(deliveries)").fetchall()
+        }
+        if "webhook_url" not in delivery_columns:
+            self.connection.execute("ALTER TABLE deliveries ADD COLUMN webhook_url TEXT")
         self.connection.commit()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
