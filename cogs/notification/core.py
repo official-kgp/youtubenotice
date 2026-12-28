@@ -1191,26 +1191,58 @@ class YouTubeNotification(commands.Cog):
                 legacy = legacy_card_details(starter)
                 item["thumbnail_url"] = item["thumbnail_url"] or legacy.get("thumbnail_url")
                 item["category_id"] = item["category_id"] or legacy.get("category_id")
-                await starter.edit(
-                    content=None, embeds=[],
-                    view=notification_layout(item, await self.notification_role_ids(guild, item, config)),
-                    allowed_mentions=PING_ROLES,
-                )
+                role_ids = await self.notification_role_ids(guild, item, config)
+                if row["webhook_url"]:
+                    webhook = discord.Webhook.from_url(row["webhook_url"], client=self.bot)
+                    await webhook.edit_message(
+                        starter.id,
+                        thread=thread,
+                        content=None,
+                        embeds=[],
+                        attachments=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
+                else:
+                    await starter.edit(
+                        content=None, embeds=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
 
             if item["status"] in {"live", "archive"} and self.bot.user is not None:
                 live_item = {**item, "status": "live", "content_type": "live"}
                 live_view_roles = await self.notification_role_ids(guild, live_item, config)
+                webhook = (
+                    discord.Webhook.from_url(row["webhook_url"], client=self.bot)
+                    if row["webhook_url"] else None
+                )
                 async for message in thread.history(limit=None, oldest_first=True):
-                    if (
+                    is_our_live_start = (
                         message.id != thread.id
-                        and message.author.id == self.bot.user.id
                         and is_live_start_message(message)
-                    ):
-                        await message.edit(
-                            content=None, embeds=[],
-                            view=live_start_layout(live_item, live_view_roles),
-                            allowed_mentions=PING_ROLES,
+                        and (
+                            message.author.id == webhook.id if webhook
+                            else message.author.id == self.bot.user.id
                         )
+                    )
+                    if is_our_live_start:
+                        if webhook:
+                            await webhook.edit_message(
+                                message.id,
+                                thread=thread,
+                                content=None,
+                                embeds=[],
+                                attachments=[],
+                                view=live_start_layout(live_item, live_view_roles),
+                                allowed_mentions=PING_ROLES,
+                            )
+                        else:
+                            await message.edit(
+                                content=None, embeds=[],
+                                view=live_start_layout(live_item, live_view_roles),
+                                allowed_mentions=PING_ROLES,
+                            )
         finally:
             if was_archived:
                 try:
@@ -1235,7 +1267,7 @@ class YouTubeNotification(commands.Cog):
 
         async with self.layout_refresh_lock:
             rows = self.database().fetchall(
-                """SELECT d.thread_id, d.last_status, v.*
+                """SELECT d.thread_id, d.last_status, d.webhook_url, v.*
                    FROM deliveries d JOIN videos v ON v.video_id=d.video_id
                    WHERE d.guild_id=? ORDER BY d.created_at DESC""",
                 (guild_id,),
