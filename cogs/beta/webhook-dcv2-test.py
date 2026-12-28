@@ -175,9 +175,9 @@ class WebhookDCV2Test(commands.Cog):
         target_thread: discord.Thread | None = None
         if isinstance(destination, discord.ForumChannel):
             await dm_channel.send(
-                "## フォーラムチャンネルを検出しました。\\n"
-                f"**チャンネル:** {destination.name}（{destination.id}）\\n\\n"
-                "Webhookで投稿する既存スレッドのIDを送信してください。\\n"
+                "## フォーラムチャンネルを検出しました。\n"
+                f"**チャンネル:** {destination.name}（{destination.id}）\n\n"
+                "Webhookで投稿する既存スレッドのIDを送信してください。\n"
                 "スレッドのURLではなく、URL末尾のスレッドIDだけを入力してください。"
             )
 
@@ -222,8 +222,8 @@ class WebhookDCV2Test(commands.Cog):
 
             target_thread = fetched_thread
             await dm_channel.send(
-                "スレッドを確認しました。\\n"
-                f"**スレッド名:** {discord.utils.escape_markdown(fetched_thread.name)}\\n"
+                "スレッドを確認しました。\n"
+                f"**スレッド名:** {discord.utils.escape_markdown(fetched_thread.name)}\n"
                 f"**Thread ID:** {fetched_thread.id}"
             )
         embed = discord.Embed(
