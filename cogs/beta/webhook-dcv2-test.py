@@ -232,9 +232,17 @@ class WebhookDCV2Test(commands.Cog):
                 view=WebhookTestLayoutView(),
                 wait=True,
             )
-        except (discord.HTTPException, discord.Forbidden, ValueError):
+        except discord.HTTPException as error:
             await dm_channel.send(
-                "Webhook送信に失敗しました。Webhookの有効性と送信先の権限を確認してください。"
+                f"Webhook送信に失敗しました（HTTP {error.status}）。\n"
+                "Discordの仕様上、通常のIncoming Webhookでは操作可能なButtonなどの"
+                "インタラクティブコンポーネントが制限されています。\n"
+                "Webhookの種類とDiscord APIの応答を確認してください。"
+            )
+            return
+        except ValueError as error:
+            await dm_channel.send(
+                f"Webhook送信時の引数またはWebhook状態に問題があります: {error}"
             )
             return
 
