@@ -718,7 +718,7 @@ class YouTubeNotification(commands.Cog):
             for config in configs:
                 delivery_item = dict(item)
                 delivery = self.database().fetchone(
-                    "SELECT thread_id, last_status FROM deliveries WHERE guild_id=? AND video_id=?",
+                    "SELECT thread_id, last_status, webhook_url FROM deliveries WHERE guild_id=? AND video_id=?",
                     (config["guild_id"], video_id),
                 )
                 previous_status = delivery["last_status"] if delivery else None
@@ -770,7 +770,8 @@ class YouTubeNotification(commands.Cog):
                 if delivery:
                     announce_start = previous_status == "upcoming" and delivery_item["status"] == "live"
                     updated = await self.update_live_thread(
-                        config, delivery["thread_id"], delivery_item, announce_start=announce_start
+                        config, delivery["thread_id"], delivery_item,
+                        announce_start=announce_start, webhook_url=delivery["webhook_url"],
                     )
                     if updated:
                         self.database().execute(
@@ -895,15 +896,37 @@ class YouTubeNotification(commands.Cog):
         )
         role_ids = await self.notification_role_ids(guild, item, config)
 
+        webhook_row = self.database().fetchone(
+            "SELECT webhook_url FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
+            (guild.id, item["channel_id"]),
+        )
+        webhook_url = webhook_row["webhook_url"] if webhook_row else None
+
         try:
-            thread, _starter = await forum.create_thread(
-                name=thread_name(item),
-                view=notification_layout(item, role_ids),
-                applied_tags=applied_tags,
-                allowed_mentions=PING_ROLES,
-                reason="YouTubeNotice automatic notification",
-            )
-        except discord.HTTPException as exc:
+            if webhook_url:
+                # A configured incoming webhook creates the Forum post itself.
+                # Keep the URL snapshot on the delivery so later edits still use
+                # the original webhook even if the channel mapping is changed.
+                webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                sent_message = await webhook.send(
+                    thread_name=thread_name(item),
+                    view=notification_layout(item, role_ids),
+                    applied_tags=applied_tags,
+                    allowed_mentions=PING_ROLES,
+                    wait=True,
+                )
+                thread_id = sent_message.channel.id
+            else:
+                # Backward-compatible route for channels without a webhook link.
+                thread, _starter = await forum.create_thread(
+                    name=thread_name(item),
+                    view=notification_layout(item, role_ids),
+                    applied_tags=applied_tags,
+                    allowed_mentions=PING_ROLES,
+                    reason="YouTubeNotice automatic notification",
+                )
+                thread_id = thread.id
+        except (discord.HTTPException, ValueError) as exc:
             log.exception(
                 "Failed to create Forum thread: guild=%s forum=%s video=%s status=%s",
                 guild.id, forum.id, item.get("video_id"), item.get("status"),
@@ -921,9 +944,10 @@ class YouTubeNotification(commands.Cog):
             return
 
         self.database().execute(
-            """INSERT OR REPLACE INTO deliveries(guild_id, video_id, thread_id, last_status)
-               VALUES(?,?,?,?)""",
-            (guild.id, item["video_id"], thread.id, item["status"]),
+            """INSERT OR REPLACE INTO deliveries
+                   (guild_id, video_id, thread_id, last_status, webhook_url)
+               VALUES(?,?,?,?,?)""",
+            (guild.id, item["video_id"], thread_id, item["status"], webhook_url),
         )
 
     async def recreate_missing_thread(
@@ -1034,7 +1058,8 @@ class YouTubeNotification(commands.Cog):
             log.exception("Status/channel tag update failed for thread %s", thread.id)
 
     async def update_live_thread(
-        self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
+        self, config: Any, thread_id: int, item: dict[str, Any],
+        announce_start: bool = False, webhook_url: str | None = None,
     ) -> bool:
         """Update an existing Forum post: title, starter card, tags, then LIVE-start post."""
         guild = self.bot.get_guild(config["guild_id"])
@@ -1051,14 +1076,35 @@ class YouTubeNotification(commands.Cog):
             if not announce_start:
                 # On the LIVE transition the scheduled-slot post is kept as-is and
                 # a dedicated LIVE-start post is sent below instead.
-                await self.refresh_starter_message(thread, item, role_ids)
+                if webhook_url:
+                    webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                    await webhook.edit_message(
+                        thread.id,
+                        thread=thread,
+                        content=None,
+                        embeds=[],
+                        attachments=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
+                else:
+                    await self.refresh_starter_message(thread, item, role_ids)
             if isinstance(forum, discord.ForumChannel):
                 await self.sync_thread_tags(forum, thread, item)
             if announce_start:
-                await thread.send(
-                    view=live_start_layout(item, role_ids),
-                    allowed_mentions=PING_ROLES,
-                )
+                if webhook_url:
+                    webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                    await webhook.send(
+                        thread=thread,
+                        view=live_start_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                        wait=True,
+                    )
+                else:
+                    await thread.send(
+                        view=live_start_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
             return True
         except discord.HTTPException as exc:
             log.exception("Failed to update YouTube thread %s", thread_id)
