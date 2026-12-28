@@ -6,57 +6,15 @@ import discord
 from discord.ext import commands
 
 
-# Keep these IDs stable so persistent component dispatch survives restarts.
-BUTTON_ACK_ID = "yn_webhook_layout_test:ack"
-BUTTON_MODAL_ID = "yn_webhook_layout_test:modal"
-
-
-class WebhookTestModal(discord.ui.Modal, title="Webhook LayoutView テスト"):
-    note = discord.ui.TextInput(
-        label="テスト入力",
-        placeholder="任意の文字を入力してください",
-        max_length=100,
-        required=True,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(
-            f"Modalの送信を受け取りました。入力文字数: {len(self.note.value)}",
-            ephemeral=True,
-        )
-
-
-class WebhookAckButton(discord.ui.Button):
-    def __init__(self) -> None:
-        super().__init__(
-            label="Button動作テスト",
-            style=discord.ButtonStyle.primary,
-            custom_id=BUTTON_ACK_ID,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(
-            "Webhookから送信されたLayoutViewのButtonがYNbotで処理されました。",
-            ephemeral=True,
-        )
-
-
-class WebhookModalButton(discord.ui.Button):
-    def __init__(self) -> None:
-        super().__init__(
-            label="Modalを開く",
-            style=discord.ButtonStyle.secondary,
-            custom_id=BUTTON_MODAL_ID,
-        )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(WebhookTestModal())
+YOUTUBE_CHANNEL_URL = "https://www.youtube.com/channel/UC_vMYWcDjmfdpH6r4TTn1MQ"
 
 
 class WebhookTestLayoutView(discord.ui.LayoutView):
-    """Webhookから送信する、再起動後の操作確認用Persistent LayoutView."""
+    """Webhookから送信する、URLボタン付きのLayoutViewテスト。"""
 
     def __init__(self) -> None:
+        # URLボタンはDiscord側で遷移するため、BotのInteraction callbackは不要。
+        # timeout=NoneとしてView自体の期限切れを避ける。
         super().__init__(timeout=None)
 
         container = discord.ui.Container()
@@ -64,23 +22,23 @@ class WebhookTestLayoutView(discord.ui.LayoutView):
         container.add_item(discord.ui.Separator())
         container.add_item(
             discord.ui.TextDisplay(
-                "このメッセージはWebhookから送信されています。\n"
-                "下のButtonを押して、YNbot側でInteractionが処理されるか確認してください。\n\n"
-                "・「Button動作テスト」: BotからEphemeral応答\n"
-                "・「Modalを開く」: Modalを表示して送信処理を確認"
+                "このメッセージはWebhookから送信されています。\\n"
+                "下のURLボタンから、風真いろはさんのYouTubeチャンネルを開けます。\\n\\n"
+                "-# LayoutView / URL Button"
             )
         )
         container.add_item(
             discord.ui.ActionRow(
-                WebhookAckButton(),
-                WebhookModalButton(),
+                discord.ui.Button(
+                    label="風真いろは YouTubeチャンネル",
+                    style=discord.ButtonStyle.link,
+                    url=YOUTUBE_CHANNEL_URL,
+                )
             )
         )
         container.add_item(discord.ui.Separator())
         container.add_item(
-            discord.ui.TextDisplay(
-                "-# Persistent LayoutView / discord.py 2.6+"
-            )
+            discord.ui.TextDisplay("-# URL Button はBotのInteraction処理を必要としません。")
         )
         self.add_item(container)
 
@@ -140,10 +98,6 @@ class WebhookConfirmView(discord.ui.View):
 class WebhookDCV2Test(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-
-    async def cog_load(self) -> None:
-        # Register stable custom_ids at startup to dispatch old webhook messages.
-        self.bot.add_view(WebhookTestLayoutView())
 
     @commands.command(name="webhooktest")
     @commands.guild_only()
