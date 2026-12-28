@@ -246,11 +246,17 @@ class WebhookDCV2Test(commands.Cog):
             return
 
         try:
-            sent_message = await webhook.send(
-                view=WebhookTestLayoutView(),
-                thread=target_thread,
-                wait=True,
-            )
+            if target_thread is not None:
+                sent_message = await webhook.send(
+                    view=WebhookTestLayoutView(),
+                    thread=target_thread,
+                    wait=True,
+                )
+            else:
+                sent_message = await webhook.send(
+                    view=WebhookTestLayoutView(),
+                    wait=True,
+                )
         except discord.HTTPException as error:
             await dm_channel.send(
                 f"Webhook送信に失敗しました（HTTP {error.status}）。\n"
@@ -266,7 +272,8 @@ class WebhookDCV2Test(commands.Cog):
         await dm_channel.send(
             "WebhookからLayoutViewを送信しました。\n"
             f"Message ID: {sent_message.id}\n"
-            f"Channel ID: {sent_message.channel.id}\n\n"
+            f"Channel ID: {sent_message.channel.id}\n"
+            + (f"Thread ID: {target_thread.id}\n\n" if target_thread is not None else "\n")
             "URLボタンから風真いろはさんのYouTubeチャンネルを開けることを確認してください。\n"
             "URLボタンはDiscord側で処理されるため、Botの永続View登録や再起動後のInteraction復旧は必要ありません。"
         )
