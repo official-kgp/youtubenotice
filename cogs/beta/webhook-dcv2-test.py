@@ -22,8 +22,8 @@ class WebhookTestLayoutView(discord.ui.LayoutView):
         container.add_item(discord.ui.Separator())
         container.add_item(
             discord.ui.TextDisplay(
-                "このメッセージはWebhookから送信されています。\\n"
-                "下のURLボタンから、風真いろはさんのYouTubeチャンネルを開けます。\\n\\n"
+                "このメッセージはWebhookから送信されています。\n"
+                "下のURLボタンから、風真いろはさんのYouTubeチャンネルを開けます。\n\n"
                 "-# LayoutView / URL Button"
             )
         )
@@ -102,7 +102,7 @@ class WebhookDCV2Test(commands.Cog):
     @commands.command(name="webhooktest")
     @commands.guild_only()
     async def webhooktest(self, ctx: commands.Context) -> None:
-        """YN!webhooktest — test a persistent LayoutView sent by webhook."""
+        """YN!webhooktest — test a webhook LayoutView with a YouTube URL button."""
         if not await self.bot.is_owner(ctx.author):
             await ctx.reply(
                 "このコマンドはBot Owner専用です。",
@@ -188,10 +188,8 @@ class WebhookDCV2Test(commands.Cog):
             )
         except discord.HTTPException as error:
             await dm_channel.send(
-                f"Webhook送信に失敗しました（HTTP {error.status}）。\n"
-                "Discordの仕様上、通常のIncoming Webhookでは操作可能なButtonなどの"
-                "インタラクティブコンポーネントが制限されています。\n"
-                "Webhookの種類とDiscord APIの応答を確認してください。"
+                f"Webhook送信に失敗しました（HTTP {error.status}）。\\n"
+                f"Discord API: {error.text or '詳細なエラー本文を取得できませんでした。'}"
             )
             return
         except ValueError as error:
@@ -201,11 +199,11 @@ class WebhookDCV2Test(commands.Cog):
             return
 
         await dm_channel.send(
-            "WebhookからLayoutViewを送信しました。\n"
-            f"Message ID: {sent_message.id}\n"
-            f"Channel ID: {sent_message.channel.id}\n\n"
-            "ButtonとModalを操作してください。Botを再起動した後もButtonが動作すれば、"
-            "永続化テスト成功です。"
+            "WebhookからLayoutViewを送信しました。\\n"
+            f"Message ID: {sent_message.id}\\n"
+            f"Channel ID: {sent_message.channel.id}\\n\\n"
+            "URLボタンから風真いろはさんのYouTubeチャンネルを開けることを確認してください。\\n"
+            "URLボタンはDiscord側で処理されるため、Botの永続View登録や再起動後のInteraction復旧は必要ありません。"
         )
 
 
