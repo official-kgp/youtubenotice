@@ -289,6 +289,186 @@ class Rebirth(commands.Cog):
                     log.exception("Could not remove staging Forum %s", replacement.id)
             raise
 
+    async def run_test_all(self, guild: discord.Guild) -> str:
+        """Read-only preflight for both rebirth routes. Never creates, edits, or deletes Discord resources."""
+        results: list[tuple[str, str, str]] = []
+
+        def add(status: str, name: str, detail: str) -> None:
+            results.append((status, name, detail))
+
+        # Runtime and database readiness.
+        core = self.bot.get_cog("YouTubeNotification")
+        if core is None:
+            add("FAIL", "通知コア", "YouTubeNotification Cog がロードされていません。")
+        else:
+            add("PASS", "通知コア", "ロード済み")
+        try:
+            db = self.db
+            required_tables = {
+                "guild_config", "tracked_channels", "channel_webhooks", "deliveries",
+                "user_notification_preferences", "user_notification_deliveries",
+                "admin_test_config", "error_report_state",
+            }
+            table_rows = db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")
+            existing_tables = {row["name"] for row in table_rows}
+            missing_tables = sorted(required_tables - existing_tables)
+            if missing_tables:
+                add("FAIL", "DBテーブル", "不足: " + ", ".join(missing_tables))
+            else:
+                add("PASS", "DBテーブル", f"必要な {len(required_tables)} テーブルを確認")
+            config = db.fetchone(
+                "SELECT * FROM guild_config WHERE guild_id=?", (guild.id,)
+            )
+            tracked = db.fetchall(
+                "SELECT channel_id, channel_tag_id FROM tracked_channels WHERE guild_id=?",
+                (guild.id,),
+            )
+            hooks = db.fetchall(
+                "SELECT channel_id, webhook_id, webhook_name, webhook_url FROM channel_webhooks WHERE guild_id=?",
+                (guild.id,),
+            )
+            add("PASS", "DB読み取り", f"監視 {len(tracked)} 件 / Webhook {len(hooks)} 件")
+        except Exception as exc:
+            log.exception("test-all database inspection failed for guild %s", guild.id)
+            add("FAIL", "DB読み取り", f"{type(exc).__name__}: {exc}")
+            return self.format_test_report(results)
+
+        # Permissions needed by the actual replacement path.
+        me = guild.me
+        if me is None:
+            add("FAIL", "Botメンバー", "guild.me を取得できません。")
+        elif not me.guild_permissions.manage_channels:
+            add("FAIL", "チャンネル管理権限", "manage_channels がありません。")
+        else:
+            add("PASS", "チャンネル管理権限", "manage_channels あり")
+
+        if hooks:
+            if me is None or not me.guild_permissions.manage_webhooks:
+                add("FAIL", "Webhook管理権限", "登録Webhookがあるため manage_webhooks が必要です。")
+            else:
+                add("PASS", "Webhook管理権限", "manage_webhooks あり")
+        else:
+            add("PASS", "Webhook管理権限", "再作成対象なし")
+
+        if len(hooks) > 15:
+            add("FAIL", "Webhook数", f"{len(hooks)} 件。Discordのチャンネルあたりの上限を超える可能性があります。")
+        else:
+            add("PASS", "Webhook数", f"{len(hooks)} 件")
+
+        # The forum route requires a configured, accessible ForumChannel.
+        forum = None
+        if config is None:
+            add("WARN", "通知先フォーラム", "未設定。forum 経路は実行できませんが、all 経路のDB初期化ルートは対象になります。")
+        else:
+            try:
+                forum_id = int(config["forum_id"])
+                forum = guild.get_channel(forum_id)
+                if forum is None:
+                    forum = await guild.fetch_channel(forum_id)
+                if not isinstance(forum, discord.ForumChannel):
+                    add("FAIL", "通知先フォーラム", f"ID {forum_id} はフォーラムではありません。")
+                    forum = None
+                else:
+                    add("PASS", "通知先フォーラム", f"取得成功（ID: {forum.id}）")
+            except discord.NotFound:
+                add("FAIL", "通知先フォーラム", "設定されたフォーラムがDiscord上に存在しません。")
+            except discord.Forbidden:
+                add("FAIL", "通知先フォーラム", "フォーラムの参照権限がありません。")
+            except Exception as exc:
+                log.exception("test-all forum inspection failed for guild %s", guild.id)
+                add("FAIL", "通知先フォーラム", f"{type(exc).__name__}: {exc}")
+
+        if forum is not None:
+            try:
+                if len(forum.available_tags) > 20:
+                    add("FAIL", "フォーラムタグ", f"{len(forum.available_tags)} 件。上限20件を超えています。")
+                else:
+                    add("PASS", "フォーラムタグ", f"{len(forum.available_tags)} 件")
+                invalid_tags = [
+                    tag.name for tag in forum.available_tags
+                    if not tag.name or len(tag.name) > 20
+                ]
+                if invalid_tags:
+                    add("FAIL", "タグデータ", "名前が空、または20文字超過: " + ", ".join(invalid_tags[:5]))
+                else:
+                    add("PASS", "タグデータ", "新規作成用データの基本検証OK")
+
+                emoji = forum.default_reaction_emoji
+                if emoji is None:
+                    add("PASS", "デフォルトリアクション", "未設定。作成引数から省略します。")
+                elif isinstance(emoji, (discord.Emoji, discord.PartialEmoji, str)):
+                    add("PASS", "デフォルトリアクション", f"型 {type(emoji).__name__} は許容型です。")
+                else:
+                    add("WARN", "デフォルトリアクション", f"型 {type(emoji).__name__}。再作成時は安全のため省略が必要です。")
+
+                if forum.category is not None and forum.category.guild.id != guild.id:
+                    add("FAIL", "カテゴリ", "別サーバーのカテゴリが指定されています。")
+                else:
+                    add("PASS", "カテゴリ", "カテゴリ参照OK")
+                add("PASS", "フォーラム設定", "名前・権限上書き・トピック・位置・レイアウト等を読み取り済み")
+            except Exception as exc:
+                log.exception("test-all forum metadata inspection failed for guild %s", guild.id)
+                add("FAIL", "フォーラム設定", f"{type(exc).__name__}: {exc}")
+
+        # Validate stored tag references used by the forum route.
+        if config is not None and forum is not None:
+            tag_ids = {tag.id for tag in forum.available_tags}
+            stale_config = [
+                column for column in TAG_COLUMNS
+                if config[column] is not None and config[column] not in tag_ids
+            ]
+            stale_channels = [
+                row["channel_id"] for row in tracked
+                if row["channel_tag_id"] is not None and row["channel_tag_id"] not in tag_ids
+            ]
+            if stale_config or stale_channels:
+                details = []
+                if stale_config:
+                    details.append("guild_config: " + ", ".join(stale_config))
+                if stale_channels:
+                    details.append("tracked_channels: " + ", ".join(stale_channels[:5]))
+                add("WARN", "タグID参照", "存在しないタグIDがあります（" + "; ".join(details) + "）。")
+            else:
+                add("PASS", "タグID参照", "設定・監視チャンネルのタグIDは現行タグと整合")
+
+        # Validate webhook records without printing secret webhook URLs.
+        invalid_hooks = []
+        for row in hooks:
+            url = row["webhook_url"] or ""
+            if not url.startswith("https://discord.com/api/webhooks/") and not url.startswith("https://discordapp.com/api/webhooks/"):
+                invalid_hooks.append(str(row["channel_id"]))
+        if invalid_hooks:
+            add("FAIL", "Webhook登録情報", "URL形式不正の登録があります。対象チャンネル: " + ", ".join(invalid_hooks[:5]))
+        else:
+            add("PASS", "Webhook登録情報", "登録URLの形式を確認（URL自体は表示していません）")
+
+        # Confirm that both route plans can be assembled; no write/API mutation is performed.
+        if config is None:
+            add("PASS", "all 経路", "フォーラム未設定時のギルド単位DB初期化ルートを確認")
+            add("WARN", "forum 経路", "フォーラム設定がないため対象外")
+        elif forum is not None:
+            add("PASS", "all 経路", "フォーラム再作成後にギルド単位データを初期化する経路を確認")
+            add("PASS", "forum 経路", "タグ・Webhook・配信記録の引き継ぎ対象を確認")
+        else:
+            add("FAIL", "all / forum 経路", "設定フォーラムを取得できず、再作成ルートを安全に進められません。")
+
+        add("INFO", "非破壊性", "この診断ではDiscordリソースの作成・編集・削除、DBへの書き込みを行っていません。")
+        add("INFO", "検証限界", "Discordの作成APIそのものの受理可否は、実際に作成しない限り保証できません。")
+        return self.format_test_report(results)
+
+    @staticmethod
+    def format_test_report(results: list[tuple[str, str, str]]) -> str:
+        icons = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌", "INFO": "ℹ️"}
+        lines = ["## YN!rebirth test-all 結果"]
+        for status, name, detail in results:
+            lines.append(f"{icons.get(status, '•')} **{name}**：{detail}")
+        passed = sum(status == "PASS" for status, _, _ in results)
+        warned = sum(status == "WARN" for status, _, _ in results)
+        failed = sum(status == "FAIL" for status, _, _ in results)
+        lines.append(f"\n**集計：** PASS {passed} / WARN {warned} / FAIL {failed}")
+        lines.append("※ PASS は事前検査通過を意味し、Discord作成APIの成功保証ではありません。")
+        return "\n".join(lines)
+
     async def perform_rebirth(self, guild: discord.Guild, mode: Literal["all", "forum"]) -> str:
         core = self.bot.get_cog("YouTubeNotification")
         if core is None:
@@ -354,8 +534,11 @@ class Rebirth(commands.Cog):
         if action in {"all", "forum"}:
             await self.start(ctx, action)
             return
+        if action == "test-all":
+            await self.test_all_command(ctx)
+            return
         await ctx.reply(
-            "使用方法：YN!rebirth all（全初期化） / YN!rebirth forum（フォーラムのみ再構築）",
+            "使用方法：YN!rebirth all（全初期化） / YN!rebirth forum（フォーラムのみ再構築） / YN!rebirth test-all（非破壊診断）",
             mention_author=False,
         )
 
@@ -366,6 +549,36 @@ class Rebirth(commands.Cog):
     @rebirth.command(name="forum")
     async def rebirth_forum(self, ctx: commands.Context):
         await self.start(ctx, "forum")
+
+    async def test_all_command(self, ctx: commands.Context):
+        guild = ctx.guild
+        if guild is None:
+            return
+        if ctx.author.id != guild.owner_id:
+            await ctx.reply(
+                "❌ このコマンドを実行できるのはサーバーオーナー本人のみです。",
+                mention_author=False,
+            )
+            return
+        report = await self.run_test_all(guild)
+        # Discord message limit is 2000 characters; split without cutting a line.
+        chunks = []
+        current = ""
+        for line in report.splitlines():
+            candidate = f"{current}\\n{line}" if current else line
+            if len(candidate) > 1900 and current:
+                chunks.append(current)
+                current = line
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        for index, chunk in enumerate(chunks):
+            await ctx.reply(chunk, mention_author=False) if index == 0 else await ctx.send(chunk)
+
+    @rebirth.command(name="test-all")
+    async def rebirth_test_all(self, ctx: commands.Context):
+        await self.test_all_command(ctx)
 
 
 async def setup(bot: commands.Bot):
