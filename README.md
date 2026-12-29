@@ -96,7 +96,7 @@ python bot.py
 ## メンバー通知設定・テスト
 
 - `YN!youtubectrl` の「メンバー向け通知パネルを送信・更新」から設置・更新できます（旧 `YN!youtubepanel` も互換用に利用可能）
-- `YN!youtubetest`：Bot Owner専用。YouTube APIを使わず、LIVE／プレミア公開／横動画／ShortsのUIをテスト
+- `YN!youtubetest`：Bot Owner専用。YouTube APIを使わず、LIVE／プレミア公開／横動画／ShortsのUIをテストできます。送信時にBot名義または登録済みWebhookを選択できます。Webhookテストでは、テスト先フォーラムとWebhookの送信先が一致している必要があります。
 
 メンバー設定はephemeralで表示され、ユーザーごとに独立して操作できます。通知カテゴリロールは `YN!youtubectrl` の「通知カテゴリロール」から設定してください。
 
