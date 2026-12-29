@@ -21,12 +21,12 @@ STATUS_LABELS = {
     "archive": "アーカイブ",
 }
 STATUS_ICONS = {
-    "upcoming": "<:Video_Schedule:1574818195288760410>",
-    "live": "<:Live_Streaming:1574813059036221445>",
-    "archive": "<:Archive:1574816935131217990>",
+    "upcoming": "<:Video_Schedule:1587487176193605733>",
+    "live": "<:Live_Streaming:1587487103313248306>",
+    "archive": "<:Archive_Streaming:1587487135751995554>",
 }
-SHORT_ICON = "<:Youtube_Shorts:1574814556369330288>"
-VIDEO_ICON = "<:Youtube_Video:1574814296158900284>"
+SHORT_ICON = "<:Youtube_Shorts:1587487064973381652>"
+VIDEO_ICON = "<:Youtube_Video:1587487030907117718>"
 LIVE_START_MESSAGE = "🔴 **ライブ配信が開始されました！**"
 
 # Mentions are only parsed on the message that should ping members.

@@ -718,7 +718,7 @@ class YouTubeNotification(commands.Cog):
             for config in configs:
                 delivery_item = dict(item)
                 delivery = self.database().fetchone(
-                    "SELECT thread_id, last_status FROM deliveries WHERE guild_id=? AND video_id=?",
+                    "SELECT thread_id, last_status, webhook_url FROM deliveries WHERE guild_id=? AND video_id=?",
                     (config["guild_id"], video_id),
                 )
                 previous_status = delivery["last_status"] if delivery else None
@@ -770,7 +770,8 @@ class YouTubeNotification(commands.Cog):
                 if delivery:
                     announce_start = previous_status == "upcoming" and delivery_item["status"] == "live"
                     updated = await self.update_live_thread(
-                        config, delivery["thread_id"], delivery_item, announce_start=announce_start
+                        config, delivery["thread_id"], delivery_item,
+                        announce_start=announce_start, webhook_url=delivery["webhook_url"],
                     )
                     if updated:
                         self.database().execute(
@@ -880,14 +881,16 @@ class YouTubeNotification(commands.Cog):
             )
         return [tag for tag in (channel_tag, type_tag) if tag is not None and tag.id]
 
-    async def create_forum_thread(self, config: Any, item: dict[str, Any]) -> None:
+    async def create_forum_thread(
+        self, config: Any, item: dict[str, Any], sender_override: str | None = None
+    ) -> bool:
         guild = self.bot.get_guild(config["guild_id"])
         if guild is None:
-            return
+            return False
         forum = guild.get_channel(config["forum_id"])
         if not isinstance(forum, discord.ForumChannel):
             log.warning("Configured destination is not a ForumChannel: guild=%s", guild.id)
-            return
+            return False
 
         applied_tags = await self.ensure_forum_tags(
             forum, guild.id, item["channel_id"], item.get("channel_title", "YouTube"),
@@ -895,15 +898,42 @@ class YouTubeNotification(commands.Cog):
         )
         role_ids = await self.notification_role_ids(guild, item, config)
 
+        webhook_row = self.database().fetchone(
+            "SELECT webhook_url FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
+            (guild.id, item["channel_id"]),
+        )
+        webhook_url = webhook_row["webhook_url"] if webhook_row else None
+        if sender_override == "bot":
+            webhook_url = None
+        elif sender_override == "webhook" and not webhook_url:
+            log.error("Webhook sender requested but no mapping exists: guild=%s channel=%s", guild.id, item["channel_id"])
+            return False
+
         try:
-            thread, _starter = await forum.create_thread(
-                name=thread_name(item),
-                view=notification_layout(item, role_ids),
-                applied_tags=applied_tags,
-                allowed_mentions=PING_ROLES,
-                reason="YouTubeNotice automatic notification",
-            )
-        except discord.HTTPException as exc:
+            if webhook_url:
+                # A configured incoming webhook creates the Forum post itself.
+                # Keep the URL snapshot on the delivery so later edits still use
+                # the original webhook even if the channel mapping is changed.
+                webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                sent_message = await webhook.send(
+                    thread_name=thread_name(item),
+                    view=notification_layout(item, role_ids),
+                    applied_tags=applied_tags,
+                    allowed_mentions=PING_ROLES,
+                    wait=True,
+                )
+                thread_id = sent_message.channel.id
+            else:
+                # Backward-compatible route for channels without a webhook link.
+                thread, _starter = await forum.create_thread(
+                    name=thread_name(item),
+                    view=notification_layout(item, role_ids),
+                    applied_tags=applied_tags,
+                    allowed_mentions=PING_ROLES,
+                    reason="YouTubeNotice automatic notification",
+                )
+                thread_id = thread.id
+        except (discord.HTTPException, ValueError) as exc:
             log.exception(
                 "Failed to create Forum thread: guild=%s forum=%s video=%s status=%s",
                 guild.id, forum.id, item.get("video_id"), item.get("status"),
@@ -918,13 +948,15 @@ class YouTubeNotification(commands.Cog):
                 ),
                 exception=exc,
             )
-            return
+            return False
 
         self.database().execute(
-            """INSERT OR REPLACE INTO deliveries(guild_id, video_id, thread_id, last_status)
-               VALUES(?,?,?,?)""",
-            (guild.id, item["video_id"], thread.id, item["status"]),
+            """INSERT OR REPLACE INTO deliveries
+                   (guild_id, video_id, thread_id, last_status, webhook_url)
+               VALUES(?,?,?,?,?)""",
+            (guild.id, item["video_id"], thread_id, item["status"], webhook_url),
         )
+        return True
 
     async def recreate_missing_thread(
         self, config: Any, thread_id: int, item: dict[str, Any]
@@ -1034,7 +1066,8 @@ class YouTubeNotification(commands.Cog):
             log.exception("Status/channel tag update failed for thread %s", thread.id)
 
     async def update_live_thread(
-        self, config: Any, thread_id: int, item: dict[str, Any], announce_start: bool = False
+        self, config: Any, thread_id: int, item: dict[str, Any],
+        announce_start: bool = False, webhook_url: str | None = None,
     ) -> bool:
         """Update an existing Forum post: title, starter card, tags, then LIVE-start post."""
         guild = self.bot.get_guild(config["guild_id"])
@@ -1051,14 +1084,35 @@ class YouTubeNotification(commands.Cog):
             if not announce_start:
                 # On the LIVE transition the scheduled-slot post is kept as-is and
                 # a dedicated LIVE-start post is sent below instead.
-                await self.refresh_starter_message(thread, item, role_ids)
+                if webhook_url:
+                    webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                    await webhook.edit_message(
+                        thread.id,
+                        thread=thread,
+                        content=None,
+                        embeds=[],
+                        attachments=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
+                else:
+                    await self.refresh_starter_message(thread, item, role_ids)
             if isinstance(forum, discord.ForumChannel):
                 await self.sync_thread_tags(forum, thread, item)
             if announce_start:
-                await thread.send(
-                    view=live_start_layout(item, role_ids),
-                    allowed_mentions=PING_ROLES,
-                )
+                if webhook_url:
+                    webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+                    await webhook.send(
+                        thread=thread,
+                        view=live_start_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                        wait=True,
+                    )
+                else:
+                    await thread.send(
+                        view=live_start_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
             return True
         except discord.HTTPException as exc:
             log.exception("Failed to update YouTube thread %s", thread_id)
@@ -1141,30 +1195,68 @@ class YouTubeNotification(commands.Cog):
             except discord.NotFound:
                 starter = None
             item = self.stored_item(row)
+            applied_tags = await self.ensure_forum_tags(
+                thread.parent, guild.id, item["channel_id"],
+                item.get("channel_title", "YouTube"), item.get("content_type", "horizontal")
+            )
+            if applied_tags:
+                await thread.edit(applied_tags=applied_tags, reason="YouTubeNotice layout/tag refresh")
             if starter is not None:
                 legacy = legacy_card_details(starter)
                 item["thumbnail_url"] = item["thumbnail_url"] or legacy.get("thumbnail_url")
                 item["category_id"] = item["category_id"] or legacy.get("category_id")
-                await starter.edit(
-                    content=None, embeds=[],
-                    view=notification_layout(item, await self.notification_role_ids(guild, item, config)),
-                    allowed_mentions=PING_ROLES,
-                )
+                role_ids = await self.notification_role_ids(guild, item, config)
+                if row["webhook_url"]:
+                    webhook = discord.Webhook.from_url(row["webhook_url"], client=self.bot)
+                    await webhook.edit_message(
+                        starter.id,
+                        thread=thread,
+                        content=None,
+                        embeds=[],
+                        attachments=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
+                else:
+                    await starter.edit(
+                        content=None, embeds=[],
+                        view=notification_layout(item, role_ids),
+                        allowed_mentions=PING_ROLES,
+                    )
 
             if item["status"] in {"live", "archive"} and self.bot.user is not None:
                 live_item = {**item, "status": "live", "content_type": "live"}
                 live_view_roles = await self.notification_role_ids(guild, live_item, config)
+                webhook = (
+                    discord.Webhook.from_url(row["webhook_url"], client=self.bot)
+                    if row["webhook_url"] else None
+                )
                 async for message in thread.history(limit=None, oldest_first=True):
-                    if (
+                    is_our_live_start = (
                         message.id != thread.id
-                        and message.author.id == self.bot.user.id
                         and is_live_start_message(message)
-                    ):
-                        await message.edit(
-                            content=None, embeds=[],
-                            view=live_start_layout(live_item, live_view_roles),
-                            allowed_mentions=PING_ROLES,
+                        and (
+                            message.author.id == webhook.id if webhook
+                            else message.author.id == self.bot.user.id
                         )
+                    )
+                    if is_our_live_start:
+                        if webhook:
+                            await webhook.edit_message(
+                                message.id,
+                                thread=thread,
+                                content=None,
+                                embeds=[],
+                                attachments=[],
+                                view=live_start_layout(live_item, live_view_roles),
+                                allowed_mentions=PING_ROLES,
+                            )
+                        else:
+                            await message.edit(
+                                content=None, embeds=[],
+                                view=live_start_layout(live_item, live_view_roles),
+                                allowed_mentions=PING_ROLES,
+                            )
         finally:
             if was_archived:
                 try:
@@ -1189,7 +1281,7 @@ class YouTubeNotification(commands.Cog):
 
         async with self.layout_refresh_lock:
             rows = self.database().fetchall(
-                """SELECT d.thread_id, d.last_status, v.*
+                """SELECT d.thread_id, d.last_status, d.webhook_url, v.*
                    FROM deliveries d JOIN videos v ON v.video_id=d.video_id
                    WHERE d.guild_id=? ORDER BY d.created_at DESC""",
                 (guild_id,),
@@ -1209,6 +1301,264 @@ class YouTubeNotification(commands.Cog):
             f"（スレッド/投稿なし {results['missing']}件・ロック中 {results['locked']}件・失敗 {results['failed']}件）"
         )
         return results["failed"] == 0, message
+
+
+    def sender_mismatch_message(self, guild_id: int, requested_sender: str) -> str:
+        if requested_sender == "webhook":
+            lead = "現在、Botによって投稿されていますがWebhookが新しく追加されています。下記の方法に従い、対応を選んでください。"
+        else:
+            lead = "現在、Webhookによって投稿されていますがBot送信が選択されています。下記の方法に従い、対応を選んでください。"
+        return lead + "\n----\n[プルダウン：選択を変更する／基本形式のみにする]"
+    
+    def get_sender_mismatches(self, guild_id: int, requested_sender: str) -> list[tuple[str, str]]:
+        rows = self.database().fetchall(
+            """SELECT d.webhook_url, v.channel_id, COALESCE(tc.channel_title, v.channel_title, v.channel_id) AS channel_title
+               FROM deliveries d JOIN videos v ON v.video_id=d.video_id
+               LEFT JOIN tracked_channels tc ON tc.guild_id=d.guild_id AND tc.channel_id=v.channel_id
+               WHERE d.guild_id=?""", (guild_id,)
+        )
+        mismatches = []
+        for row in rows:
+            current_is_webhook = bool(row["webhook_url"])
+            if (requested_sender == "webhook" and not current_is_webhook) or (requested_sender == "bot" and current_is_webhook):
+                mismatches.append((row["channel_id"], row["channel_title"]))
+        return mismatches
+
+    def rebuild_summary(self, preview: dict[str, Any], order: str, sender: str, fallback: str) -> str:
+        order_label = {"old": "古い順", "new": "新しい順"}.get(order, order)
+        sender_label = "Bot" if sender == "bot" else "Webhook"
+        channels = len(preview["items_by_channel"])
+        latest = sum(len(items) for items in preview["items_by_channel"].values())
+        fallback_label = {
+            "abort": "未連携があれば中止",
+            "linked": "連携チャンネルのみ送信（未連携はスキップ）",
+            "bot_all": "全チャンネルBot送信",
+            "fallback_bot": "連携済みWebhook／未連携Bot",
+        }.get(fallback, fallback)
+        return (
+            "【再構築内容の最終確認】\n"
+            f"順序：{order_label}\n投稿者：{sender_label}\n"
+            f"対象監視チャンネル：{channels}件\n"
+            f"再作成予定：最大{latest}件（各チャンネル最新10件）\n"
+            f"削除対象として確認した既存投稿：{len(preview['delete_rows'])}件\n"
+            f"Webhook未連携時：{fallback_label}\n\n"
+            "この操作では既存通知スレッドを削除します。実行ボタンを押すまで削除は行いません。"
+        )
+
+    async def preview_guild_rebuild(self, guild_id: int) -> tuple[bool, Any]:
+        if not API_KEY:
+            return False, "YOUTUBE_API_KEY が設定されていません。"
+        guild = self.bot.get_guild(guild_id)
+        config = self.database().fetchone(
+            """SELECT guild_id, forum_id, live_notify_role_id, video_notify_role_id,
+                      all_notify_role_id, short_tag_id, horizontal_tag_id,
+                      live_tag_id, premiere_tag_id, archive_tag_id
+               FROM guild_config WHERE guild_id=?""", (guild_id,)
+        )
+        if guild is None or config is None:
+            return False, "サーバーまたは通知先設定を確認できません。"
+        forum = guild.get_channel(config["forum_id"])
+        if not isinstance(forum, discord.ForumChannel):
+            try:
+                forum = await guild.fetch_channel(config["forum_id"])
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return False, "設定済みの通知先フォーラムを取得できません。"
+        if not isinstance(forum, discord.ForumChannel):
+            return False, "設定先がForumChannelではありません。"
+        me = guild.me
+        perms = forum.permissions_for(me) if me else None
+        if not perms or not (perms.view_channel and perms.send_messages and perms.send_messages_in_threads and perms.manage_threads and perms.manage_channels):
+            return False, "Botにフォーラムの閲覧・投稿・スレッド管理・チャンネル管理権限が不足しています。"
+        tracked = self.database().fetchall(
+            "SELECT channel_id, channel_title FROM tracked_channels WHERE guild_id=? ORDER BY added_at",
+            (guild_id,)
+        )
+        if not tracked:
+            return False, "監視チャンネルが登録されていません。"
+        items_by_channel: dict[str, list[dict[str, Any]]] = {}
+        unlinked = []
+        for tracked_row in tracked:
+            channel_id = tracked_row["channel_id"]
+            metadata = await self.api_get("channels", {"part": "contentDetails,snippet", "id": channel_id})
+            meta_items = (metadata or {}).get("items") or []
+            if len(meta_items) != 1 or meta_items[0].get("id") != channel_id:
+                return False, f"YouTubeチャンネル情報を検証できませんでした：{tracked_row['channel_title'] or channel_id}"
+            meta = meta_items[0]
+            playlist_id = (meta.get("contentDetails") or {}).get("relatedPlaylists", {}).get("uploads")
+            if not playlist_id:
+                return False, f"Uploads Playlistを取得できません：{channel_id}"
+            playlist = await self.api_get("playlistItems", {
+                "part": "contentDetails,snippet", "playlistId": playlist_id, "maxResults": LATEST_UPLOADS_PER_CHANNEL
+            })
+            if playlist is None:
+                return False, f"最新動画一覧を取得できません：{channel_id}"
+            playlist_items = playlist.get("items") or []
+            ids = []
+            for entry in playlist_items:
+                details = entry.get("contentDetails") or {}
+                snippet = entry.get("snippet") or {}
+                video_id = details.get("videoId")
+                if video_id and (not snippet.get("resourceId") or (snippet["resourceId"].get("channelId") in (None, channel_id))):
+                    ids.append(video_id)
+            videos = await self.fetch_video_batch(ids)
+            if videos is None or len(videos) != len(set(ids)):
+                return False, f"動画詳細の取得が不完全です：{channel_id}"
+            if any(v.get("channel_id") != channel_id or not v.get("video_id") for v in videos):
+                return False, f"動画と監視チャンネルのIDが一致しません：{channel_id}"
+            # A channel can have fewer than ten uploads; an empty list is valid only when the API explicitly returned no uploads.
+            if ids and not videos:
+                return False, f"動画情報を検証できません：{channel_id}"
+            videos.sort(key=lambda v: v.get("published_at") or "", reverse=True)
+            items_by_channel[channel_id] = videos[:LATEST_UPLOADS_PER_CHANNEL]
+            mapping = self.database().fetchone(
+                "SELECT webhook_url FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id)
+            )
+            webhook_valid = False
+            if mapping and mapping["webhook_url"]:
+                try:
+                    candidate = discord.Webhook.from_url(mapping["webhook_url"], client=self.bot)
+                    webhook_info = await candidate.fetch()
+                    webhook_valid = (
+                        webhook_info.channel_id == forum.id
+                        and webhook_info.guild_id == guild_id
+                    )
+                except (discord.HTTPException, ValueError):
+                    log.warning("Webhook preflight validation failed: guild=%s channel=%s", guild_id, channel_id)
+            if not webhook_valid:
+                unlinked.append((channel_id, tracked_row["channel_title"] or channel_id))
+        rows = self.database().fetchall(
+            """SELECT d.guild_id, d.video_id, d.thread_id, d.last_status, d.webhook_url,
+                      v.channel_id, v.title, v.channel_title, v.status, v.published_at,
+                      v.actual_start_time, v.actual_end_time, v.scheduled_start_time,
+                      v.content_type, v.thumbnail_url, v.category_id
+               FROM deliveries d LEFT JOIN videos v ON v.video_id=d.video_id
+               WHERE d.guild_id=?""", (guild_id,)
+        )
+        delete_rows = []
+        for row in rows:
+            try:
+                thread = guild.get_thread(row["thread_id"]) or await guild.fetch_channel(row["thread_id"])
+            except discord.NotFound:
+                delete_rows.append(row)
+                continue
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                return False, f"既存投稿の事前確認に失敗しました（thread_id={row['thread_id']}）：{exc}"
+            if isinstance(thread, discord.Thread) and thread.parent_id == forum.id:
+                delete_rows.append(row)
+        return True, {
+            "config": config, "forum_id": forum.id, "items_by_channel": items_by_channel,
+            "delete_rows": delete_rows, "unlinked_channels": unlinked,
+        }
+
+    async def execute_guild_rebuild(
+        self, guild_id: int, preview: dict[str, Any], order: str, sender: str, fallback: str
+    ) -> tuple[bool, str]:
+        if self.layout_refresh_lock.locked():
+            return False, "表示形式の更新は既に実行中です。"
+        async with self.layout_refresh_lock:
+            guild = self.bot.get_guild(guild_id)
+            config = self.database().fetchone(
+                """SELECT guild_id, forum_id, live_notify_role_id, video_notify_role_id,
+                          all_notify_role_id, short_tag_id, horizontal_tag_id,
+                          live_tag_id, premiere_tag_id, archive_tag_id
+                   FROM guild_config WHERE guild_id=?""", (guild_id,)
+            )
+            if guild is None or config is None or config["forum_id"] != preview["forum_id"]:
+                return False, "設定が事前確認後に変更されたため中止しました。既存投稿は削除していません。"
+            if sender == "webhook" and preview["unlinked_channels"] and fallback == "abort":
+                return False, "Webhook未連携チャンネルがあるため中止しました。"
+            if fallback == "linked":
+                skip_channels = {channel_id for channel_id, _ in preview["unlinked_channels"]}
+            else:
+                skip_channels = set()
+            log.info(
+                "Starting guild notification rebuild: guild=%s forum=%s order=%s sender=%s delete_candidates=%s latest_items=%s",
+                guild_id, preview["forum_id"], order, sender,
+                len(preview["delete_rows"]),
+                sum(len(items) for items in preview["items_by_channel"].values()),
+            )
+            deleted = 0
+            for row in preview["delete_rows"]:
+                thread_id = row["thread_id"]
+                try:
+                    thread = guild.get_thread(thread_id) or await guild.fetch_channel(thread_id)
+                    if not isinstance(thread, discord.Thread) or thread.parent_id != preview["forum_id"]:
+                        log.warning(
+                            "Skipping delivery outside configured ForumChannel during rebuild: guild=%s thread=%s forum=%s",
+                            guild_id, thread_id, preview["forum_id"],
+                        )
+                        continue
+                    await thread.delete(reason="YouTubeNotice notification rebuild")
+                    self.database().execute(
+                        "DELETE FROM deliveries WHERE guild_id=? AND video_id=? AND thread_id=?",
+                        (guild_id, row["video_id"], thread_id),
+                    )
+                    deleted += 1
+                except discord.NotFound:
+                    self.database().execute(
+                        "DELETE FROM deliveries WHERE guild_id=? AND video_id=? AND thread_id=?",
+                        (guild_id, row["video_id"], thread_id),
+                    )
+                    deleted += 1
+                except discord.HTTPException as exc:
+                    log.exception("Rebuild deletion stopped: guild=%s thread=%s", guild_id, thread_id)
+                    return False, f"削除途中で停止しました。削除済み{deleted}件、未処理以降はDB記録を保持しています。thread_id={thread_id} / {exc}"
+            created = 0
+            failed = []
+            channel_ids = list(preview["items_by_channel"])
+            for channel_id in channel_ids:
+                items = preview["items_by_channel"][channel_id]
+                items = sorted(items, key=lambda v: v.get("published_at") or "", reverse=(order == "old"))
+                for item in items:
+                    if channel_id in skip_channels:
+                        continue
+                    # Persist fetched metadata without marking historical uploads as newly eligible.
+                    self.database().execute(
+                        """INSERT INTO videos(video_id,channel_id,title,channel_title,status,published_at,
+                               notification_eligible,updated_at,actual_start_time,actual_end_time,
+                               scheduled_start_time,content_type,thumbnail_url,category_id)
+                           VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?)
+                           ON CONFLICT(video_id) DO UPDATE SET
+                             title=excluded.title, channel_title=excluded.channel_title,
+                             status=excluded.status, published_at=excluded.published_at,
+                             actual_start_time=COALESCE(excluded.actual_start_time,videos.actual_start_time),
+                             actual_end_time=COALESCE(excluded.actual_end_time,videos.actual_end_time),
+                             scheduled_start_time=COALESCE(excluded.scheduled_start_time,videos.scheduled_start_time),
+                             content_type=excluded.content_type,
+                             thumbnail_url=COALESCE(excluded.thumbnail_url,videos.thumbnail_url),
+                             category_id=COALESCE(excluded.category_id,videos.category_id),
+                             updated_at=excluded.updated_at""",
+                        (item["video_id"], item["channel_id"], item["title"], item["channel_title"],
+                         item["status"], item.get("published_at"), utc_now(), item.get("actual_start_time"),
+                         item.get("actual_end_time"), item.get("scheduled_start_time"),
+                         item.get("content_type"), item.get("thumbnail_url"), item.get("category_id")),
+                    )
+                    unlinked_ids = {cid for cid, _ in preview["unlinked_channels"]}
+                    if sender == "bot" or fallback == "bot_all" or (fallback == "fallback_bot" and channel_id in unlinked_ids):
+                        route = "bot"
+                    else:
+                        route = "webhook"
+                    try:
+                        async with self.process_lock:
+                            ok = await self.create_forum_thread(config, item, sender_override=route)
+                        if ok:
+                            created += 1
+                        else:
+                            failed.append(item["video_id"])
+                    except Exception:
+                        log.exception("Rebuild creation failed: guild=%s video=%s", guild_id, item["video_id"])
+                        failed.append(item["video_id"])
+                    await asyncio.sleep(0.35)
+            log.info(
+                "Guild notification rebuild completed: guild=%s order=%s sender=%s deleted=%s created=%s failed=%s",
+                guild_id, order, sender, deleted, created, len(failed),
+            )
+            message = f"再構築を終了しました。削除{deleted}件／新規作成{created}件／作成失敗{len(failed)}件"
+            if failed:
+                message += "。失敗動画ID：" + ", ".join(failed[:10])
+            return not failed, message
+
 
     async def test_latest_video(self, guild_id: int, channel_id: str) -> tuple[bool, str]:
         """Fetch one latest upload through YouTube API and run the normal delivery path."""

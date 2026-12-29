@@ -108,9 +108,10 @@ class ConfigCategorySelect(discord.ui.Select):
             discord.SelectOption(label="エラーログ送信先", value="errorlog", emoji="🧾"),
             discord.SelectOption(label="メンバー向け通知パネル", value="memberpanel", emoji="📨"),
             discord.SelectOption(label="監視チャンネル", value="channels", emoji="📺"),
+            discord.SelectOption(label="Webhook連携", value="webhooks", emoji="🔗"),
             discord.SelectOption(
                 label="通知の表示形式を最新に更新", value="refresh_layout", emoji="🔄",
-                description="YouTube APIを使わず、既存の通知を現在のLayoutViewで再描画します",
+                description="通知の順序・投稿者・表示形式を更新します",
             ),
         ]
         super().__init__(placeholder="変更する設定カテゴリーを選択してください",
@@ -153,6 +154,7 @@ def make_config_detail_view(cog, guild_id: int, category: str):
         "errorlog": "エラーログ送信先│Config",
         "memberpanel": "メンバー向け通知パネル│Config",
         "channels": "監視チャンネル│Config",
+        "webhooks": "Webhook連携│Config",
     }
     view = discord.ui.LayoutView(timeout=None)
     card = discord.ui.Container()
@@ -206,6 +208,32 @@ def make_config_detail_view(cog, guild_id: int, category: str):
         ))
         card.add_item(discord.ui.ActionRow(MemberPanelTargetSelect(cog, guild_id, selected)))
         card.add_item(discord.ui.ActionRow(PublishMemberPanelButton(cog)))
+    elif category == "webhooks":
+        webhook_rows = cog.db.fetchall(
+            """SELECT cw.channel_id, cw.webhook_id, cw.webhook_name, tc.channel_title
+               FROM channel_webhooks cw
+               LEFT JOIN tracked_channels tc
+                 ON tc.guild_id=cw.guild_id AND tc.channel_id=cw.channel_id
+               WHERE cw.guild_id=?
+               ORDER BY tc.channel_title, cw.channel_id""",
+            (guild_id,),
+        )
+        lines = [
+            "• " + (row["channel_title"] or row["channel_id"])
+            + " → " + (row["webhook_name"] or "Webhook")
+            + " (ID: " + str(row["webhook_id"]) + ")"
+            for row in webhook_rows[:15]
+        ] or ["未設定"]
+        if len(webhook_rows) > 15:
+            lines.append("ほか " + str(len(webhook_rows) - 15) + " 件")
+        card.add_item(discord.ui.TextDisplay(
+            "監視対象YouTubeチャンネルごとに、通知を送信するWebhookを紐付けます。\n"
+            "Webhookの送信先は、上で設定した通知先フォーラムである必要があります。\n\n"
+            + "**現在の連携：** " + str(len(webhook_rows)) + "件\n"
+            + "\n".join(lines)
+            + "\n\nWebhook URLは認証情報です。入力はBotとのDMで行い、画面には表示しません。"
+        ))
+        card.add_item(discord.ui.ActionRow(ConfigWebhookOperationSelect(cog)))
     elif category == "channels":
         lines = [
             "• " + (row["channel_title"] or row["channel_id"]) + " (" + row["channel_id"] + ")"
@@ -316,6 +344,34 @@ class ConfigOperationSelect(discord.ui.Select):
             return
 
 
+class ConfigWebhookOperationSelect(discord.ui.Select):
+    def __init__(self, cog):
+        self.cog = cog
+        super().__init__(
+            placeholder="Webhook連携の操作を選択",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="Webhookを設定・変更", value="set", emoji="🔗"),
+                discord.SelectOption(label="Webhook連携を解除", value="remove", emoji="🗑️"),
+            ],
+            custom_id="yn:config:webhook:operation",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_config_admin(interaction, 0):
+            await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            await self.cog.run_webhook_operation(interaction, self.values[0])
+        except Exception:
+            log.exception("Webhook configuration operation failed.")
+            await interaction.followup.send(
+                "❌ Webhook連携の処理中にエラーが発生しました。Botログを確認してください。"
+            )
+
+
 class YouTubeConfigPanel(discord.ui.LayoutView):
     def __init__(self, cog, guild_id: int):
         super().__init__(timeout=None)
@@ -344,6 +400,178 @@ class YouTubeConfigPanel(discord.ui.LayoutView):
         card.add_item(discord.ui.Separator())
         card.add_item(discord.ui.ActionRow(ConfigCategorySelect(cog, guild_id)))
         self.add_item(card)
+
+
+
+
+class RebuildSetupView(discord.ui.View):
+    def __init__(self, cog, guild_id: int):
+        super().__init__(timeout=300)
+        self.cog, self.guild_id = cog, guild_id
+        self.order = "keep"
+        self.sender = "bot"
+        self.fallback = "abort"
+        self.preview = None
+
+    @discord.ui.select(
+        placeholder="通知の並び順・更新方法",
+        options=[
+            discord.SelectOption(label="古い順", value="old"),
+            discord.SelectOption(label="新しい順", value="new"),
+            discord.SelectOption(label="そのまま", value="keep"),
+        ],
+    )
+    async def order_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.order = select.values[0]
+        await interaction.response.defer()
+
+    @discord.ui.select(
+        placeholder="投稿者（送信方式）",
+        options=[
+            discord.SelectOption(label="Bot", value="bot"),
+            discord.SelectOption(label="Webhook", value="webhook"),
+        ],
+    )
+    async def sender_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.sender = select.values[0]
+        await interaction.response.defer()
+
+    @discord.ui.button(label="内容を確認する", style=discord.ButtonStyle.primary)
+    async def review(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_config_admin(interaction, self.guild_id):
+            await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        core = self.cog.bot.get_cog("YouTubeNotification")
+        if core is None:
+            await interaction.response.send_message("通知コアが起動していません。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self.order == "keep":
+            mismatch = core.get_sender_mismatches(self.guild_id, self.sender)
+            if mismatch:
+                await interaction.followup.send(
+                    core.sender_mismatch_message(self.guild_id, self.sender),
+                    view=KeepMismatchView(self.cog, self.guild_id, mismatch),
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                "既存スレッドを削除・再作成せず、現在の通知レイアウト・通知ロール・フォーラムタグを更新します。",
+                view=RebuildConfirmView(self.cog, self.guild_id, "keep", self.sender, "abort", None),
+                ephemeral=True,
+            )
+            return
+        ok, preview = await core.preview_guild_rebuild(self.guild_id)
+        if not ok:
+            await interaction.followup.send("事前確認に失敗しました。既存スレッドは変更していません。\n" + str(preview), ephemeral=True)
+            return
+        self.preview = preview
+        unlinked = preview["unlinked_channels"]
+        if self.sender == "webhook" and unlinked:
+            names = "\n".join(f"・{name}（{channel_id}）" for channel_id, name in unlinked)
+            await interaction.followup.send(
+                "Webhook未連携の監視チャンネルがあります。\n" + names
+                + "\n送信方法を選択してください。選択と最終確認が完了するまで既存投稿は削除しません。",
+                view=RebuildFallbackView(self.cog, self.guild_id, self.order, self.sender, preview),
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            core.rebuild_summary(preview, self.order, self.sender, "abort"),
+            view=RebuildConfirmView(self.cog, self.guild_id, self.order, self.sender, "abort", preview),
+            ephemeral=True,
+        )
+
+
+class RebuildFallbackView(discord.ui.View):
+    def __init__(self, cog, guild_id: int, order: str, sender: str, preview: dict):
+        super().__init__(timeout=300)
+        self.cog, self.guild_id, self.order, self.sender, self.preview = cog, guild_id, order, sender, preview
+        self.policy = "abort"
+
+    @discord.ui.select(
+        placeholder="Webhook未連携チャンネルの扱い",
+        options=[
+            discord.SelectOption(label="中止する", value="abort"),
+            discord.SelectOption(label="連携チャンネルのみ送信", value="linked"),
+            discord.SelectOption(label="どちらもBotから送信", value="bot_all"),
+            discord.SelectOption(label="登録済▶Webhook、未登録▶Bot", value="fallback_bot"),
+        ],
+    )
+    async def policy_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.policy = select.values[0]
+        await interaction.response.defer()
+
+    @discord.ui.button(label="この設定で確認へ進む", style=discord.ButtonStyle.primary)
+    async def continue_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_config_admin(interaction, self.guild_id):
+            await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        if self.policy == "abort":
+            await interaction.response.edit_message(content="処理を中止しました。既存投稿は変更していません。", view=None)
+            return
+        core = self.cog.bot.get_cog("YouTubeNotification")
+        await interaction.response.edit_message(
+            content=core.rebuild_summary(self.preview, self.order, self.sender, self.policy),
+            view=RebuildConfirmView(self.cog, self.guild_id, self.order, self.sender, self.policy, self.preview),
+        )
+
+
+class RebuildConfirmView(discord.ui.View):
+    def __init__(self, cog, guild_id: int, order: str, sender: str, fallback: str, preview):
+        super().__init__(timeout=300)
+        self.cog, self.guild_id = cog, guild_id
+        self.order, self.sender, self.fallback, self.preview = order, sender, fallback, preview
+
+    @discord.ui.button(label="最終確認：実行する", style=discord.ButtonStyle.danger)
+    async def execute(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_config_admin(interaction, self.guild_id):
+            await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        core = self.cog.bot.get_cog("YouTubeNotification")
+        if core is None:
+            await interaction.followup.send("通知コアが起動していません。", ephemeral=True)
+            return
+        if self.order == "keep":
+            ok, result = await core.refresh_guild_layouts(self.guild_id)
+        else:
+            ok, result = await core.execute_guild_rebuild(
+                self.guild_id, self.preview, self.order, self.sender, self.fallback
+            )
+        await interaction.followup.send(("✅ " if ok else "⚠️ ") + result, ephemeral=True)
+
+    @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="キャンセルしました。既存投稿は変更していません。", view=None)
+
+
+class KeepMismatchView(discord.ui.View):
+    def __init__(self, cog, guild_id: int, mismatch):
+        super().__init__(timeout=300)
+        self.cog, self.guild_id, self.mismatch = cog, guild_id, mismatch
+
+    @discord.ui.select(
+        placeholder="対応を選択してください",
+        options=[
+            discord.SelectOption(label="選択を変更する", value="change"),
+            discord.SelectOption(label="基本形式のみにする", value="basic"),
+        ],
+    )
+    async def choice(self, interaction: discord.Interaction, select: discord.ui.Select):
+        if not is_config_admin(interaction, self.guild_id):
+            await interaction.response.send_message("サーバー管理権限が必要です。", ephemeral=True)
+            return
+        if select.values[0] == "change":
+            await interaction.response.edit_message(
+                content="選択を変更する場合は、再構築設定に戻って「新しい順」または「古い順」を選択してください。",
+                view=RebuildSetupView(self.cog, self.guild_id)
+            )
+            return
+        await interaction.response.edit_message(
+            content="基本形式のみを更新します。既存投稿の投稿者・スレッドは変更しません。",
+            view=RebuildConfirmView(self.cog, self.guild_id, "keep", "keep", "abort", None),
+        )
 
 
 class YouTubeConfig(commands.Cog):
@@ -377,7 +605,7 @@ class YouTubeConfig(commands.Cog):
             return
         try:
             self.bot.add_view(YouTubeConfigPanel(self, 0))
-            for category in ("forum", "roles", "tags", "errorlog", "memberpanel", "channels"):
+            for category in ("forum", "roles", "tags", "errorlog", "memberpanel", "channels", "webhooks"):
                 self.bot.add_view(make_config_detail_view(self, 0, category))
             self._persistent_view_registered = True
             log.info("YouTubeConfig persistent view registered.")
@@ -518,24 +746,149 @@ class YouTubeConfig(commands.Cog):
             await self.refresh_panel(interaction)
         await interaction.followup.send("✅ " + ID_FIELDS[field] + "を更新しました。")
 
+
+    async def read_webhook_url_dm(self, interaction: discord.Interaction) -> str | None:
+        """Read the secret webhook URL in DM so it is never posted in the guild."""
+        try:
+            dm = await interaction.user.create_dm()
+            await dm.send(
+                "## Webhook URLの入力\n"
+                "連携するWebhook URLをこのDMに送信してください。\n"
+                "Webhook URLはパスワードと同等の認証情報です。第三者に共有しないでください。"
+            )
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "BotからDMを送信できませんでした。DMを受信できる設定にしてから再度お試しください。"
+            )
+            return None
+
+        def check(message: discord.Message) -> bool:
+            return message.author.id == interaction.user.id and message.channel.id == dm.id
+
+        try:
+            message = await self.bot.wait_for("message", check=check, timeout=180)
+        except asyncio.TimeoutError:
+            await dm.send("入力期限を過ぎました。Webhook連携は変更されていません。")
+            return None
+
+        value = message.content.strip()
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            log.warning("Could not delete a webhook URL message from the user's DM.")
+        return value
+
+    async def run_webhook_operation(self, interaction: discord.Interaction, action: str):
+        guild = interaction.guild
+        if guild is None:
+            return
+        if action not in {"set", "remove"}:
+            return
+
+        raw_channel_id = await self.read_channel_message(
+            interaction,
+            "Webhookを紐付けるYouTubeチャンネルのID・@ハンドル・チャンネルURL"
+        )
+        if raw_channel_id is None:
+            return
+        core = self.bot.get_cog("YouTubeNotification")
+        if core is None:
+            await interaction.followup.send("通知コアが起動していません。")
+            return
+        channel_id = await core.resolve_channel_id(raw_channel_id)
+        if not channel_id:
+            await interaction.followup.send(
+                "❌ UCから始まるチャンネルID、@ハンドル、またはYouTubeチャンネルURLを確認してください。"
+            )
+            return
+        tracked = self.db.fetchone(
+            "SELECT channel_title FROM tracked_channels WHERE guild_id=? AND channel_id=?",
+            (guild.id, channel_id),
+        )
+        if tracked is None:
+            await interaction.followup.send(
+                "❌ このサーバーで監視登録されているYouTubeチャンネルIDを入力してください。"
+            )
+            return
+
+        if action == "remove":
+            cursor = self.db.execute(
+                "DELETE FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
+                (guild.id, channel_id),
+            )
+            await interaction.followup.send(
+                "✅ Webhook連携を解除しました。" if cursor.rowcount
+                else "このYouTubeチャンネルにはWebhook連携が設定されていません。"
+            )
+            await interaction.message.edit(
+                view=make_config_detail_view(self, guild.id, "webhooks")
+            )
+            return
+
+        webhook_url = await self.read_webhook_url_dm(interaction)
+        if not webhook_url:
+            return
+        try:
+            webhook = discord.Webhook.from_url(webhook_url, client=self.bot)
+            webhook_info = await webhook.fetch()
+        except (ValueError, discord.HTTPException, discord.Forbidden):
+            await interaction.followup.send(
+                "❌ Webhookを確認できませんでした。URLが正しいか、Webhookが削除されていないか確認してください。"
+            )
+            return
+
+        config = self.db.fetchone(
+            "SELECT forum_id FROM guild_config WHERE guild_id=?", (guild.id,)
+        )
+        if not config:
+            await interaction.followup.send("先に通知先フォーラムを設定してください。")
+            return
+        destination = guild.get_channel(webhook_info.channel_id)
+        if destination is None:
+            try:
+                destination = await guild.fetch_channel(webhook_info.channel_id)
+            except discord.HTTPException:
+                destination = None
+        if (
+            webhook_info.channel_id != config["forum_id"]
+            or not isinstance(destination, discord.ForumChannel)
+        ):
+            await interaction.followup.send(
+                "❌ このWebhookの送信先は、設定済みの通知先フォーラムと一致しません。"
+                "通知先フォーラムに作成したWebhook URLを入力してください。"
+            )
+            return
+
+        self.db.execute(
+            """INSERT INTO channel_webhooks
+                   (guild_id, channel_id, webhook_id, webhook_name, webhook_url, updated_at)
+               VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)
+               ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                   webhook_id=excluded.webhook_id,
+                   webhook_name=excluded.webhook_name,
+                   webhook_url=excluded.webhook_url,
+                   updated_at=CURRENT_TIMESTAMP""",
+            (guild.id, channel_id, webhook_info.id, webhook_info.name, webhook_url),
+        )
+        await interaction.message.edit(
+            view=make_config_detail_view(self, guild.id, "webhooks")
+        )
+        await interaction.followup.send(
+            "✅ " + (tracked["channel_title"] or channel_id)
+            + " にWebhook「" + (webhook_info.name or "名称未設定") + "」を連携しました。"
+        )
+
     async def run_layout_refresh(self, interaction: discord.Interaction):
         guild = interaction.guild
         core = self.bot.get_cog("YouTubeNotification")
-        await interaction.response.defer(ephemeral=True, thinking=True)
         if guild is None or core is None:
-            await interaction.followup.send("通知コアが起動していません。", ephemeral=True)
+            await interaction.response.send_message("通知コアが起動していません。", ephemeral=True)
             return
-        try:
-            ok, result = await core.refresh_guild_layouts(guild.id)
-        except Exception:
-            log.exception("Layout refresh failed for guild %s.", guild.id)
-            ok, result = False, "表示形式の更新中にエラーが発生しました。Botログを確認してください。"
-        try:
-            # Reset the dropdown so the same option can be selected again.
-            await self.refresh_panel(interaction)
-        except discord.HTTPException:
-            log.warning("Could not reset config panel after layout refresh.", exc_info=True)
-        await interaction.followup.send(("✅ " if ok else "❌ ") + result, ephemeral=True)
+        await interaction.response.send_message(
+            "更新方法と投稿者を選択してください。古い順・新しい順では、最終確認後に既存の通知スレッドを削除して再作成します。",
+            view=RebuildSetupView(self, guild.id),
+            ephemeral=True,
+        )
 
     async def run_channel_operation(self, interaction: discord.Interaction, action: str):
         guild = interaction.guild
