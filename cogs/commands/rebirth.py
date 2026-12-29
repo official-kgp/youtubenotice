@@ -280,6 +280,22 @@ class Rebirth(commands.Cog):
         old_id = None
         if config:
             forum, old_id, _ = await self.replace_forum(guild, False, False)
+        else:
+            # Even if the configured Forum was already removed manually, clear
+            # every guild-scoped record requested by the all mode.
+            con = self.db.connection
+            con.execute("BEGIN")
+            try:
+                for table in (
+                    "deliveries", "tracked_channels", "channel_webhooks",
+                    "user_notification_preferences", "user_notification_deliveries",
+                    "admin_test_config", "error_report_state", "guild_config",
+                ):
+                    con.execute(f"DELETE FROM {table} WHERE guild_id=?", (guild.id,))
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
 
         # Keep global cache and subscriptions needed by other guilds.
         for row in channels:
