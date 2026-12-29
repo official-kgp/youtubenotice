@@ -14,6 +14,16 @@ TAG_COLUMNS = (
 )
 
 
+class RebirthButton(discord.ui.Button):
+    def __init__(self, owner, callback_name: str, **kwargs):
+        super().__init__(**kwargs)
+        self.owner = owner
+        self.callback_name = callback_name
+
+    async def callback(self, interaction: discord.Interaction):
+        await getattr(self.owner, self.callback_name)(interaction)
+
+
 class RebirthView(discord.ui.LayoutView):
     def __init__(self, cog, guild_id: int, owner_id: int, mode: Literal["all", "forum"], phase: int = 1):
         super().__init__(timeout=180)
@@ -42,8 +52,8 @@ class RebirthView(discord.ui.LayoutView):
             box.add_item(discord.ui.TextDisplay(desc))
             box.add_item(discord.ui.TextDisplay("**第1確認：** 内容を確認して「次へ」を押してください。"))
             box.add_item(discord.ui.ActionRow(
-                discord.ui.Button(label="次へ", style=discord.ButtonStyle.danger, custom_id=f"rebirth:{mode}:next", callback=self.next_step),
-                discord.ui.Button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id=f"rebirth:{mode}:cancel", callback=self.cancel),
+                RebirthButton(self, "next_step", label="次へ", style=discord.ButtonStyle.danger, custom_id=f"rebirth:{mode}:next"),
+                RebirthButton(self, "cancel", label="キャンセル", style=discord.ButtonStyle.secondary, custom_id=f"rebirth:{mode}:cancel"),
             ))
         else:
             box.add_item(discord.ui.TextDisplay("## ⛔ 最終確認"))
@@ -53,8 +63,8 @@ class RebirthView(discord.ui.LayoutView):
                 "\n**第2確認：** 実行する場合のみ「実行を確定」を押してください。"
             ))
             box.add_item(discord.ui.ActionRow(
-                discord.ui.Button(label="実行を確定", style=discord.ButtonStyle.danger, custom_id=f"rebirth:{mode}:execute", callback=self.execute),
-                discord.ui.Button(label="キャンセル", style=discord.ButtonStyle.secondary, custom_id=f"rebirth:{mode}:cancel2", callback=self.cancel),
+                RebirthButton(self, "execute", label="実行を確定", style=discord.ButtonStyle.danger, custom_id=f"rebirth:{mode}:execute"),
+                RebirthButton(self, "cancel", label="キャンセル", style=discord.ButtonStyle.secondary, custom_id=f"rebirth:{mode}:cancel2"),
             ))
         self.add_item(box)
 
@@ -89,10 +99,12 @@ class RebirthView(discord.ui.LayoutView):
         self.stop()
 
     async def on_timeout(self):
-        for row in self.children:
-            if isinstance(row, discord.ui.ActionRow):
-                for child in row.children:
-                    child.disabled = True
+        for container in self.children:
+            if isinstance(container, discord.ui.Container):
+                for row in container.children:
+                    if isinstance(row, discord.ui.ActionRow):
+                        for child in row.children:
+                            child.disabled = True
 
 
 class Rebirth(commands.Cog):
