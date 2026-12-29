@@ -1432,7 +1432,7 @@ class YouTubeNotification(commands.Cog):
                       v.channel_id, v.title, v.channel_title, v.status, v.published_at,
                       v.actual_start_time, v.actual_end_time, v.scheduled_start_time,
                       v.content_type, v.thumbnail_url, v.category_id
-               FROM deliveries d JOIN videos v ON v.video_id=d.video_id
+               FROM deliveries d LEFT JOIN videos v ON v.video_id=d.video_id
                WHERE d.guild_id=?""", (guild_id,)
         )
         delete_rows = []
@@ -1472,13 +1472,24 @@ class YouTubeNotification(commands.Cog):
                 skip_channels = {channel_id for channel_id, _ in preview["unlinked_channels"]}
             else:
                 skip_channels = set()
+            log.info(
+                "Starting guild notification rebuild: guild=%s forum=%s order=%s sender=%s delete_candidates=%s latest_items=%s",
+                guild_id, preview["forum_id"], order, sender,
+                len(preview["delete_rows"]),
+                sum(len(items) for items in preview["items_by_channel"].values()),
+            )
             deleted = 0
             for row in preview["delete_rows"]:
                 thread_id = row["thread_id"]
                 try:
                     thread = guild.get_thread(thread_id) or await guild.fetch_channel(thread_id)
-                    if isinstance(thread, discord.Thread) and thread.parent_id == preview["forum_id"]:
-                        await thread.delete(reason="YouTubeNotice notification rebuild")
+                    if not isinstance(thread, discord.Thread) or thread.parent_id != preview["forum_id"]:
+                        log.warning(
+                            "Skipping delivery outside configured ForumChannel during rebuild: guild=%s thread=%s forum=%s",
+                            guild_id, thread_id, preview["forum_id"],
+                        )
+                        continue
+                    await thread.delete(reason="YouTubeNotice notification rebuild")
                     self.database().execute(
                         "DELETE FROM deliveries WHERE guild_id=? AND video_id=? AND thread_id=?",
                         (guild_id, row["video_id"], thread_id),
