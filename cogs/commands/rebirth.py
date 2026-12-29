@@ -182,21 +182,34 @@ class Rebirth(commands.Cog):
         staging_name = (old_name[:82] + "・再構築中")[:100]
         replacement = None
         try:
-            replacement = await guild.create_forum(
-                name=staging_name,
-                category=old.category,
-                overwrites=old.overwrites,
-                topic=old.topic,
-                position=old_position,
-                nsfw=old.nsfw,
-                slowmode_delay=old.slowmode_delay,
-                default_auto_archive_duration=old.default_auto_archive_duration,
-                default_thread_slowmode_delay=old.default_thread_slowmode_delay,
-                available_tags=tag_templates,
-                default_reaction_emoji=old.default_reaction_emoji,
-                default_layout=old.default_layout,
-                reason="YouTubeNotice rebirth",
-            )
+            forum_kwargs = {
+                "name": staging_name,
+                "category": old.category,
+                "overwrites": old.overwrites,
+                "topic": old.topic,
+                "position": old_position,
+                "nsfw": old.nsfw,
+                "slowmode_delay": old.slowmode_delay,
+                "default_auto_archive_duration": old.default_auto_archive_duration,
+                "default_thread_slowmode_delay": old.default_thread_slowmode_delay,
+                "available_tags": tag_templates,
+                "default_layout": old.default_layout,
+                "reason": "YouTubeNotice rebirth",
+            }
+
+            # discord.py does not accept None for this argument. A ForumChannel
+            # without a configured default reaction returns None, so omit it.
+            default_reaction_emoji = old.default_reaction_emoji
+            if isinstance(default_reaction_emoji, (discord.Emoji, discord.PartialEmoji, str)):
+                forum_kwargs["default_reaction_emoji"] = default_reaction_emoji
+            elif default_reaction_emoji is not None:
+                log.warning(
+                    "Unsupported default_reaction_emoji type %s for Forum %s; omitting it",
+                    type(default_reaction_emoji).__name__,
+                    old.id,
+                )
+
+            replacement = await guild.create_forum(**forum_kwargs)
 
             id_map = {}
             if keep_tags:
