@@ -344,9 +344,9 @@ class Rebirth(commands.Cog):
 
         if hooks:
             if me is None or not me.guild_permissions.manage_webhooks:
-                add("FAIL", "Webhook管理権限", "登録Webhookがあるため manage_webhooks が必要です。")
+                add("FAIL", "Webhook管理権限", "forum 経路では登録Webhookの再作成に manage_webhooks が必要です。")
             else:
-                add("PASS", "Webhook管理権限", "manage_webhooks あり")
+                add("PASS", "Webhook管理権限", "forum 経路で必要な manage_webhooks あり")
         else:
             add("PASS", "Webhook管理権限", "再作成対象なし")
 
@@ -565,7 +565,7 @@ class Rebirth(commands.Cog):
         chunks = []
         current = ""
         for line in report.splitlines():
-            candidate = f"{current}\\n{line}" if current else line
+            candidate = f"{current}\n{line}" if current else line
             if len(candidate) > 1900 and current:
                 chunks.append(current)
                 current = line
