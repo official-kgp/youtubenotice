@@ -25,14 +25,18 @@ class RebirthButton(discord.ui.Button):
 
 
 class RebirthView(discord.ui.LayoutView):
-    def __init__(self, cog, guild_id: int, owner_id: int, mode: Literal["all", "forum"], phase: int = 1):
+    def __init__(self, cog, guild_id: int, owner_id: int, mode: Literal["all", "forum"], guild_name: str, phase: int = 1):
         super().__init__(timeout=180)
         self.cog, self.guild_id, self.owner_id = cog, guild_id, owner_id
         self.mode, self.phase = mode, phase
+        self.guild_name = guild_name
         title = "ギルド設定の全初期化" if mode == "all" else "フォーラムのみ再構築"
         box = discord.ui.Container(accent_colour=discord.Colour.red())
         if phase == 1:
             box.add_item(discord.ui.TextDisplay(f"## ⚠️ {title}"))
+            box.add_item(discord.ui.TextDisplay(
+                f"**対象サーバー：** {discord.utils.escape_markdown(self.guild_name)}\\n**操作：** {title}"
+            ))
             box.add_item(discord.ui.Separator())
             if mode == "all":
                 desc = (
@@ -79,10 +83,11 @@ class RebirthView(discord.ui.LayoutView):
         return True
 
     async def next_step(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(view=RebirthView(self.cog, self.guild_id, self.owner_id, self.mode, 2))
+        await interaction.response.edit_message(view=RebirthView(self.cog, self.guild_id, self.owner_id, self.mode, self.guild_name, 2))
 
     async def cancel(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(content="キャンセルしました。設定は変更されていません。", view=None)
+        await interaction.response.edit_message(view=None)
+        await interaction.followup.send("キャンセルしました。設定は変更されていません。", ephemeral=True)
 
     async def execute(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
