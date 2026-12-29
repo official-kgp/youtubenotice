@@ -35,7 +35,7 @@ class RebirthView(discord.ui.LayoutView):
         if phase == 1:
             box.add_item(discord.ui.TextDisplay(f"## ⚠️ {title}"))
             box.add_item(discord.ui.TextDisplay(
-                f"**対象サーバー：** {discord.utils.escape_markdown(self.guild_name)}\\n**操作：** {title}"
+                f"**対象サーバー：** {discord.utils.escape_markdown(self.guild_name)}\n**操作：** {title}"
             ))
             box.add_item(discord.ui.Separator())
             if mode == "all":
@@ -137,11 +137,22 @@ class Rebirth(commands.Cog):
         if self.bot.get_cog("YouTubeNotification") is None:
             await ctx.reply("❌ 通知コアが起動していません。", mention_author=False)
             return
-        label = "ギルド設定の全初期化" if mode == "all" else "フォーラムのみ再構築"
-        await ctx.send(
-            f"**対象サーバー：** {discord.utils.escape_markdown(guild.name)}\n**操作：** {label}",
-            view=RebirthView(self, guild.id, ctx.author.id, mode),
-        )
+        try:
+            # Components V2 messages cannot include legacy content or embeds.
+            # Put all visible text in the LayoutView's TextDisplay components.
+            await ctx.send(
+                view=RebirthView(self, guild.id, ctx.author.id, mode, guild.name)
+            )
+        except Exception:
+            log.exception(
+                "Could not send rebirth confirmation view (guild=%s, mode=%s)",
+                guild.id,
+                mode,
+            )
+            await ctx.reply(
+                "❌ 確認画面の送信に失敗しました。Botログを確認してください。",
+                mention_author=False,
+            )
 
     async def replace_forum(self, guild: discord.Guild, keep_tags: bool, keep_webhooks: bool):
         cfg = self.db.fetchone("SELECT forum_id FROM guild_config WHERE guild_id=?", (guild.id,))
