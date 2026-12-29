@@ -318,6 +318,13 @@ class Rebirth(commands.Cog):
     @commands.group(name="rebirth", invoke_without_command=True)
     @commands.guild_only()
     async def rebirth(self, ctx: commands.Context):
+        # Fallback dispatch: also handles environments where Cog command
+        # registration did not attach nested subcommands as expected.
+        parts = (ctx.message.content or "").strip().split()
+        action = parts[1].lower() if len(parts) >= 2 else ""
+        if action in {"all", "forum"}:
+            await self.start(ctx, action)
+            return
         await ctx.reply(
             "使用方法：YN!rebirth all（全初期化） / YN!rebirth forum（フォーラムのみ再構築）",
             mention_author=False,
