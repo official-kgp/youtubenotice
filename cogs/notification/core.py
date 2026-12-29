@@ -1303,6 +1303,13 @@ class YouTubeNotification(commands.Cog):
         return results["failed"] == 0, message
 
 
+    def sender_mismatch_message(self, guild_id: int, requested_sender: str) -> str:
+        if requested_sender == "webhook":
+            lead = "現在、Botによって投稿されていますがWebhookが新しく追加されています。下記の方法に従い、対応を選んでください。"
+        else:
+            lead = "現在、Webhookによって投稿されていますがBot送信が選択されています。下記の方法に従い、対応を選んでください。"
+        return lead + "\n----\n[プルダウン：選択を変更する／基本形式のみにする]"
+    
     def get_sender_mismatches(self, guild_id: int, requested_sender: str) -> list[tuple[str, str]]:
         rows = self.database().fetchall(
             """SELECT d.webhook_url, v.channel_id, COALESCE(tc.channel_title, v.channel_title, v.channel_id) AS channel_title
@@ -1407,7 +1414,18 @@ class YouTubeNotification(commands.Cog):
                 "SELECT webhook_url FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
                 (guild_id, channel_id)
             )
-            if not mapping or not mapping["webhook_url"]:
+            webhook_valid = False
+            if mapping and mapping["webhook_url"]:
+                try:
+                    candidate = discord.Webhook.from_url(mapping["webhook_url"], client=self.bot)
+                    webhook_info = await candidate.fetch()
+                    webhook_valid = (
+                        webhook_info.channel_id == forum.id
+                        and webhook_info.guild_id == guild_id
+                    )
+                except (discord.HTTPException, ValueError):
+                    log.warning("Webhook preflight validation failed: guild=%s channel=%s", guild_id, channel_id)
+            if not webhook_valid:
                 unlinked.append((channel_id, tracked_row["channel_title"] or channel_id))
         rows = self.database().fetchall(
             """SELECT d.guild_id, d.video_id, d.thread_id, d.last_status, d.webhook_url,
@@ -1480,7 +1498,7 @@ class YouTubeNotification(commands.Cog):
             channel_ids = list(preview["items_by_channel"])
             for channel_id in channel_ids:
                 items = preview["items_by_channel"][channel_id]
-                items = sorted(items, key=lambda v: v.get("published_at") or "", reverse=(order == "new"))
+                items = sorted(items, key=lambda v: v.get("published_at") or "", reverse=(order == "old"))
                 for item in items:
                     if channel_id in skip_channels:
                         continue

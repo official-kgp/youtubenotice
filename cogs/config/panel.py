@@ -450,7 +450,7 @@ class RebuildSetupView(discord.ui.View):
             mismatch = core.get_sender_mismatches(self.guild_id, self.sender)
             if mismatch:
                 await interaction.followup.send(
-                    "現在、既存の通知投稿者と選択された送信方式が異なります。Webhookが新しく追加された場合も含め、下記の方法に従い対応を選択してください。\n----\n[プルダウン：選択を変更する／基本形式のみにする]",
+                    core.sender_mismatch_message(self.guild_id, self.sender),
                     view=KeepMismatchView(self.cog, self.guild_id, mismatch),
                     ephemeral=True,
                 )
