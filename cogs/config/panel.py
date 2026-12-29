@@ -614,11 +614,21 @@ class YouTubeConfig(commands.Cog):
             return
 
         raw_channel_id = await self.read_channel_message(
-            interaction, "Webhookを紐付けるYouTubeチャンネルID（UCから始まるID）"
+            interaction,
+            "Webhookを紐付けるYouTubeチャンネルのID・@ハンドル・チャンネルURL"
         )
         if raw_channel_id is None:
             return
-        channel_id = raw_channel_id.strip()
+        core = self.bot.get_cog("YouTubeNotification")
+        if core is None:
+            await interaction.followup.send("通知コアが起動していません。")
+            return
+        channel_id = await core.resolve_channel_id(raw_channel_id)
+        if not channel_id:
+            await interaction.followup.send(
+                "❌ UCから始まるチャンネルID、@ハンドル、またはYouTubeチャンネルURLを確認してください。"
+            )
+            return
         tracked = self.db.fetchone(
             "SELECT channel_title FROM tracked_channels WHERE guild_id=? AND channel_id=?",
             (guild.id, channel_id),
