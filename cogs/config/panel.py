@@ -450,7 +450,7 @@ class RebuildSetupView(discord.ui.View):
             mismatch = core.get_sender_mismatches(self.guild_id, self.sender)
             if mismatch:
                 await interaction.followup.send(
-                    "現在の投稿者と選択された送信方式が異なります。下記から対応を選択してください。",
+                    "現在、既存の通知投稿者と選択された送信方式が異なります。Webhookが新しく追加された場合も含め、下記の方法に従い対応を選択してください。\n----\n[プルダウン：選択を変更する／基本形式のみにする]",
                     view=KeepMismatchView(self.cog, self.guild_id, mismatch),
                     ephemeral=True,
                 )
@@ -564,7 +564,8 @@ class KeepMismatchView(discord.ui.View):
             return
         if select.values[0] == "change":
             await interaction.response.edit_message(
-                content="一度戻って「新しい順」または「古い順」を選択してください。", view=None
+                content="選択を変更する場合は、再構築設定に戻って「新しい順」または「古い順」を選択してください。",
+                view=RebuildSetupView(self.cog, self.guild_id)
             )
             return
         await interaction.response.edit_message(

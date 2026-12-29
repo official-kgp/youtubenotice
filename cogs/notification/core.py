@@ -1403,12 +1403,6 @@ class YouTubeNotification(commands.Cog):
                 return False, f"動画情報を検証できません：{channel_id}"
             videos.sort(key=lambda v: v.get("published_at") or "", reverse=True)
             items_by_channel[channel_id] = videos[:LATEST_UPLOADS_PER_CHANNEL]
-            self.database().execute(
-                """INSERT INTO channel_cache(channel_id, uploads_playlist_id, channel_title, initialized)
-                   VALUES(?,?,?,0) ON CONFLICT(channel_id) DO UPDATE SET
-                   uploads_playlist_id=excluded.uploads_playlist_id, channel_title=excluded.channel_title""",
-                (channel_id, playlist_id, (meta.get("snippet") or {}).get("title") or tracked_row["channel_title"]),
-            )
             mapping = self.database().fetchone(
                 "SELECT webhook_url FROM channel_webhooks WHERE guild_id=? AND channel_id=?",
                 (guild_id, channel_id)
@@ -1511,7 +1505,8 @@ class YouTubeNotification(commands.Cog):
                          item.get("actual_end_time"), item.get("scheduled_start_time"),
                          item.get("content_type"), item.get("thumbnail_url"), item.get("category_id")),
                     )
-                    if sender == "bot" or fallback == "bot_all" or (fallback == "fallback_bot" and channel_id in skip_channels):
+                    unlinked_ids = {cid for cid, _ in preview["unlinked_channels"]}
+                    if sender == "bot" or fallback == "bot_all" or (fallback == "fallback_bot" and channel_id in unlinked_ids):
                         route = "bot"
                     else:
                         route = "webhook"
